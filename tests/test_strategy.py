@@ -32,6 +32,8 @@ def setup(routine='{"checklist": [{"id": "c1", "status": "done", "note": "she ag
 
 
 def test_a_leader_gets_a_grand_strategy_and_works_through_its_checklist():
+    """Written once the turn's decisions are made (in the background in a real game: Next Turn doesn't wait for
+    it), and followed from the next turn on."""
     g, link, a, plans, c = setup()
     c.on_new_turn()
     assert len(plans_made(plans)) == 1 and "you have no grand strategy yet" in plans_made(plans)[0][1][0]["content"]
@@ -39,13 +41,13 @@ def test_a_leader_gets_a_grand_strategy_and_works_through_its_checklist():
     assert st["grand_strategy"] == "Grow, then take Rome's coast." and st["model"] == "opus"
     [mind] = [e for e in c.entries if e["kind"] == "strategy"]
     assert mind["channel"] == "minds" and mind["plan"] == "Take Ostia"
-    assert next(x for x in st["checklist"] if x["id"] == "c1")["status"] == "done"     # the routine turn ticked it
-    ctx = a.build_context(g, "turn", [])["your_grand_strategy"]
-    assert [x["id"] for x in ctx["checklist"]] == ["c2"] and ctx["done_so_far"] == ["Make friends with Elizabeth"]
-    # the next turns don't rewrite it ...
+    # the next turns don't rewrite it, and work through its checklist ...
     link.world[0] = "TURN|61|0|-1757092276"
     c.on_new_turn()
     assert len(plans_made(plans)) == 1
+    assert next(x for x in st["checklist"] if x["id"] == "c1")["status"] == "done"     # the routine turn ticked it
+    ctx = a.build_context(g, "turn", [])["your_grand_strategy"]
+    assert [x["id"] for x in ctx["checklist"]] == ["c2"] and ctx["done_so_far"] == ["Make friends with Elizabeth"]
     # ... but every 25 turns, they do
     link.world[0] = "TURN|86|0|-1757092276"
     c.on_new_turn()
@@ -175,7 +177,9 @@ def test_leaders_without_a_handwritten_persona_get_one_written_once(tmp_path):
 
 def test_a_checklist_note_is_stamped_with_the_turn_once():
     g, link, a, plans, c = setup('{"checklist": [{"id": "c2", "status": "doing", "note": "T60: army gathering"}]}')
-    c.on_new_turn()
+    c.on_new_turn()                                   # the strategy comes at the end of this turn
+    link.world[0] = "TURN|61|0|-1757092276"
+    c.on_new_turn()                                   # and its checklist is worked on in the next
     note = next(x for x in a.memory.strategy["checklist"] if x["id"] == "c2")["note"]
     assert note.endswith(": army gathering") and note.count("T") == 1
 
@@ -226,3 +230,15 @@ def test_opus_writes_a_strategy_now_and_then_and_sonnet_the_rest():
     a.memory.strategy = {"turn": 100, "model": "opus", "grand_strategy": "old"}   # written before this rule
     a.talk_client = sonnet
     assert a._strategy_writers(120)[0][0] is sonnet and a._strategy_writers(150)[0][0] is opus
+
+
+def test_in_a_real_game_the_long_thinking_doesnt_hold_the_turn():
+    """Grand strategies, personas and memory summaries go to the background worker (Next Turn doesn't wait)."""
+    g, link, a, plans, c = setup()
+    queued = []
+    c.background = queued.append
+    c.on_new_turn()
+    assert plans_made(plans) == [] and queued      # the turn is done; the strategy is still to come
+    for job in queued:
+        job()
+    assert len(plans_made(plans)) == 1 and a.memory.strategy["grand_strategy"] == "Grow, then take Rome's coast."

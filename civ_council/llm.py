@@ -149,13 +149,20 @@ class ClaudeCodeClient:
     Usage counts against your plan's 5-hour and weekly limits.
     """
 
-    def __init__(self, model: str = "haiku", binary: str | None = None, timeout: float = 180):
+    def __init__(self, model: str = "haiku", binary: str | None = None, timeout: float = 180, think: bool = True):
         self.model = model
         self.name = f"claude-code:{model}"
         self.binary = find_claude(binary) or binary or "claude"
         self.timeout = timeout
+        self.think = think   # False: no extended thinking even if your Claude Code settings turn it on
         self._safe_mode = True
         self._workdir = tempfile.mkdtemp(prefix="civ-council-leader-")
+
+    def quick(self) -> "ClaudeCodeClient":
+        """The same model without extended thinking, for a short structured answer such as the advisor's turn card.
+        With "alwaysThinkingEnabled" in your settings, `claude -p` thinks first: on the card that was ~4000 tokens
+        and 54 s, against 740 tokens and 16 s without, for the same answer (December 2026)."""
+        return ClaudeCodeClient(self.model, self.binary, self.timeout, think=False)
 
     def _cmd(self, system_file: str) -> list[str]:
         cmd = [self.binary, "-p", "--model", self.model, "--output-format", "json",
@@ -163,6 +170,8 @@ class ClaudeCodeClient:
                "--max-turns", "1", "--no-session-persistence"]
         if self._safe_mode:
             cmd.append("--safe-mode")
+        if not self.think:
+            cmd += ["--settings", '{"alwaysThinkingEnabled": false}']
         return cmd
 
     def complete(self, system: str, messages: list[dict], max_tokens: int = 1200) -> str:
@@ -219,9 +228,11 @@ class ScriptedClient:
 
 
 def make_client(provider: str, model: str | None = None, base_url: str | None = None,
-                claude_bin: str | None = None) -> LLMClient:
+                claude_bin: str | None = None, think: bool = True) -> LLMClient:
+    """`think` False: no extended thinking for Claude Code, whatever your settings say (the leaders, the
+    advisor's turn card). The other providers don't think unless asked."""
     if provider == "claude-code":
-        client = ClaudeCodeClient(model or "haiku", binary=claude_bin)
+        client = ClaudeCodeClient(model or "haiku", binary=claude_bin, think=think)
         check_claude_login(find_claude(claude_bin))
         return client
     if provider == "anthropic":

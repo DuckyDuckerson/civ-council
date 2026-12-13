@@ -2,7 +2,10 @@
 # Civ Council: double-click to play with your real Civ 6 game.
 # Start Civ 6 and load a single-player game first. Leaders use Claude Code on your subscription with the
 # defaults (Haiku for turns, Sonnet when they talk with you, Opus for grand strategy, Sonnet for your advisor);
-# change any of it in the browser's ⚙️ Settings. --lan lets your phone open it on the same wifi.
+# change any of it in the browser's ⚙️ Settings. You chat in the game, in the Civ Council window (mod/CivCouncil);
+# the browser page (http://localhost:8765, add --open to open it at start) has the History, Settings and deals.
+# Only this Mac can open the page. To let your phone in, add --lan after the command, but then anyone on the
+# same wifi can open it too: it has no password.
 # Close this window (or press Ctrl+C) to stop. Anything you add after the command is passed along.
 cd "$(dirname "$0")" || exit 1
 
@@ -22,7 +25,7 @@ if [ -z "$PY" ]; then
   exit 1
 fi
 
-"$PY" -m civ_council.web --game civ6 --provider claude-code --model haiku --lan --open "$@"
+"$PY" -m civ_council.web --game civ6 --provider claude-code --model haiku "$@"
 status=$?
 if [ "$status" -ne 0 ] && [ "$status" -ne 130 ]; then   # 130 = you pressed Ctrl+C: nothing went wrong
   echo

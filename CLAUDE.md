@@ -9,6 +9,55 @@ Read README.md first. What works in the real game, and why, is in `bridge/PROBE_
   script decide. Design rule: every decision that isn't moving a unit (government, friends, war, peace,
   deals, research, civics...) should be Claude's. When Civ's own AI makes one anyway, the leader is told
   (`decided_without_you`) and gets the final say where Civ allows it.
+- Wars start only when a leader declares one: the CivCouncil mod (`Data/CivCouncil_WarByLeaders.sql`) takes
+  war declarations, joint-war deals, the DENOUNCED->WAR transition and its attack operations' wish for war
+  away from Civ's own AI (probe 18).
+- Cities are founded only where and when a leader orders: the mod's "Council Settle" is Civ's own settle plan
+  aimed at the leader's site (ordinary settle target, never one a script supplies: that froze the game), and
+  Civ's own "Settle New City" is neither triggered nor allowed (probe 19).
+- Next Turn waits for the council: the mod's `UI/ActionPanel_CivCouncil.lua` replaces Civ's Action Panel (the
+  expansion's own one included underneath) and holds the turn while the leaders or the advisor still work on it,
+  or the council hasn't seen the turn begin (`seen_turn`). The in-game window decides (`Gate()` in
+  `CivCouncil.lua`); no word from Civ Council for 6 s frees the button. Civ's own reasons to wait come first;
+  Shift+Enter, Civ's forced end turn, is left alone. It waits for the leaders' turn and their answers to you, not
+  for their talk among themselves: that runs on a worker of its own (`Council.background`, `Server.chatter_jobs`),
+  one round at a time, and stops when a new turn begins (they read the rest in that turn). Personas, grand
+  strategies and memory summaries go there too (`Council._reflect`): a new strategy guides the leader from the
+  next turn; a new turn's decisions wait for background work under way (`_chatter_lock`). A turn that begins while Civ Council is down (a restart, a
+  crash) is taken when it starts (`Server.first_turn`: it took earlier turns of this game, not this one).
+- No model translates anything. The leaders and the advisor write in the game's language (the rule only, in
+  the system prompt and last in every task: nobody is asked again); Civ Council's own lines, the leaders' orders included,
+  come from the phrase table (`words.py`, `words_ru.py`), and a line it doesn't know is logged
+  (`[words] no ru template`) for a template to be added. `translate.py` is no longer used.
+- What the leaders say stays inside the game's world: no turn numbers or ids in messages (`NO_TURN_TALK`, the
+  rule only: asking again for such a message cost a call for half the leaders a turn). Their thoughts keep them.
+- The leaders don't forget what was said long ago: `LeaderMemory.archive` keeps every message they said or heard
+  (summaries never touch it; an older game's is filled from chat.json, `Council.fill_archives`), and before a
+  leader answers, what was just said to it is searched for there (`LeaderMemory.search`, word forms folded) and
+  given as `recalled_from_your_chats`. Each relationship carries `pact_history` from the pact book: who offered
+  which pact and how it ended. Both are "the record": the leader trusts them over its notes.
+- Leaders keep their word in deeds too: a pact that keeps two leaders' cities N tiles apart (its words say so,
+  `pacts.min_distance`) marks the city_sites it rules out (`breaks_your_pact`) and stops a settle order there
+  (`Council._settle_breaks`), unless the leader ends that pact in the same reply; a standing settle order a newer
+  pact rules out is dropped. Civ's own settle plans started before the mod ("Settle New City") stay in a save and
+  can still found a city where Civ's AI chose (Kolar, about T158); Lua can't abort an AI operation.
+- Public chat is for words to everyone: the leaders choose whom they write to ("to"), and are told that words for
+  one leader go to that leader, even an answer to a public statement (the old reply task said to answer in public).
+- Civ's own AI's trade offer to you: the hook closes its conversation at once, and the leader screen still puts up
+  the trade screen once its leader has loaded, with nothing behind it (its Accept could take the deal past the
+  leaders). `CC_ON_SHOW_DEAL` turns such an offer down and puts the screen away in the same frame, as the trade
+  screen does when time runs out. `CC_QUIET_VERSION` makes a running game take a newer hook (QUIET_CHECK_LUA).
+- Every new city is news, with who chose its site: the bridge keeps every city it has seen in its state
+  (`known_cities`, across restarts) and tells each new one ("order": its leader's settle site, "civ_ai": Civ's own
+  AI, then also a line in the news and a notice to the leader, "you"). The settle order is taken off by the next
+  look at it (`_try_settle`), which says "settle: founded X" in the leader's orders.
+- A leader answers you once: after it has had the last word with you this turn, it doesn't write to you again
+  until you write (a reply round about something else used to repeat the answer).
+- The game has one tuner channel and every read waits its turn: a leader's district sites are one read for all
+  its cities (`TILES_ALL_LUA`; a read per city and district was 351 reads, 46 s a turn), and the game window is
+  polled every 2.5 s instead of 1 s while the council thinks (under the window's 6 s LINK_QUIET).
+- Each turn logs where its time went (`[turn] T170 took 172 s: reading the game ..., leaders thinking ...`) and
+  its slowest reads of the game by Lua snippet (`[turn] reading the game: TILES_LUA 351x 46 s, ...`).
 - Single-player only, not multiplayer (scripted changes risk desyncs).
 - Leaders use `claude -p` on the player's own Claude subscription: never `--bare` (it skips the subscription login),
   `--safe-mode`, `--tools ""`, run from an empty temp dir, ANTHROPIC_API_KEY stripped. Cheap models by default

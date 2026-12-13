@@ -1,0 +1,128 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Civ Council: the chat window inside Civ 6.
+     Window frame and controls follow LLM Leaders (MIT, see ../LICENSE-LLM-Leaders.txt).
+     Every caption is set from Lua: Cyrillic in an XML String attribute doesn't show in the game. -->
+<Context Name="CivCouncil">
+
+  <!-- Opens the window: centred under the top panel -->
+  <GridButton ID="OpenButton" Anchor="C,T" Offset="0,38" Size="200,32" Style="MainButton" String=""/>
+
+  <Container ID="Window" Anchor="C,C" Size="1040,660" Hidden="1">
+    <!-- Catches the mouse so clicks don't fall through to the map -->
+    <BoxButton Size="parent,parent" Color="0,0,0,0" ConsumeMouseButton="1" ConsumeMouseWheel="1"/>
+    <Grid Size="parent,parent" Style="DropShadow2" Color="255,255,255,200"/>
+    <Grid ID="Frame" Size="parent-6,parent-6" Anchor="C,C" Style="EventPopupFrame">
+
+      <Grid Style="EventPopupTitleBar" Size="parent-32,52" Offset="0,14" Anchor="C,T">
+        <Label ID="Title" Style="FontFlair22" Color0="235,225,200,255" FontStyle="Shadow" Anchor="C,C" String=""/>
+      </Grid>
+      <Button ID="CloseButton" Anchor="R,T" Offset="8,8" Style="CloseButtonLarge"/>
+
+      <!-- Connection and turn -->
+      <Label ID="Connection" Anchor="L,T" Offset="28,70" Style="FontNormal12" Color0="200,200,200,255" String=""/>
+
+      <!-- Channels: World, World News, Advisor, group chats, leaders -->
+      <Container Anchor="L,T" Offset="22,92" Size="240,parent-120">
+        <Box Size="parent,parent" Color="0,0,0,90"/>
+        <ScrollPanel ID="ChannelScroll" Size="parent-6,parent-46" Offset="3,4" Vertical="1" AutoScrollBar="1">
+          <ScrollBar Style="Slider_Blue" Anchor="R,T" Offset="-2,0"/>
+          <Stack ID="ChannelStack" StackGrowth="Bottom" StackPadding="3" Anchor="L,T"/>
+        </ScrollPanel>
+        <!-- A group chat of your own, with the leaders you pick -->
+        <GridButton ID="NewGroupButton" Anchor="C,B" Offset="0,5" Size="226,32" Style="ButtonControl" String=""/>
+      </Container>
+
+      <!-- The open chat -->
+      <Container ID="ChatArea" Anchor="L,T" Offset="272,92" Size="parent-300,parent-120">
+        <Label ID="ChanTitle" Anchor="L,T" Offset="4,0" Style="FontFlair16" Color0="240,215,140,255" String=""/>
+        <Label ID="ChanSub" Anchor="L,T" Offset="4,22" Style="FontNormal12" Color0="190,190,190,255" String=""/>
+        <Stack ID="ActionStack" Anchor="L,T" Offset="0,42" StackGrowth="Right" StackPadding="4"/>
+        <!-- Negotiation: a deal, a pact, a delegation or embassy; in a group chat, invite and leave -->
+        <Stack ID="TalkStack" Anchor="L,T" Offset="0,78" StackGrowth="Right" StackPadding="4"/>
+
+        <!-- Position and height are set in LayoutChat() -->
+        <Container ID="MessagePanel" Anchor="L,T" Offset="0,42" Size="parent,parent-90">
+          <Box ID="MessageBg" Size="parent,parent" Color="0,0,0,110"/>
+          <ScrollPanel ID="MessageScroll" Size="parent-8,parent-8" Offset="4,4" Vertical="1" AutoScrollBar="1">
+            <ScrollBar Style="Slider_Blue" Anchor="R,T" Offset="-2,0"/>
+            <Stack ID="MessageStack" StackGrowth="Bottom" StackPadding="16" Anchor="L,T" Offset="4,4"/>
+          </ScrollPanel>
+        </Container>
+
+        <!-- A form over the chat (a deal, a pact, a new group chat, an invitation). Laid out in LayoutChat() -->
+        <Container ID="Panel" Anchor="L,T" Offset="0,42" Size="parent,parent-42" Hidden="1">
+          <Box ID="PanelBg" Size="parent,parent" Color="5,20,35,240"/>
+          <Label ID="PanelTitle" Anchor="L,T" Offset="10,8" Style="FontFlair16" Color0="240,215,140,255" String=""/>
+          <Label ID="PanelHint" Anchor="L,T" Offset="10,32" Style="FontNormal12" Color0="190,190,190,255" WrapWidth="680" String=""/>
+          <ScrollPanel ID="PanelScroll" Anchor="L,T" Offset="6,56" Size="parent-12,parent-112" Vertical="1" AutoScrollBar="1">
+            <ScrollBar Style="Slider_Blue" Anchor="R,T" Offset="-2,0"/>
+            <Stack ID="PanelStack" StackGrowth="Bottom" StackPadding="4" Anchor="L,T" Offset="4,0"/>
+          </ScrollPanel>
+          <Label ID="PanelStatus" Anchor="L,B" Offset="10,16" Style="FontNormal12" Color0="255,170,120,255" WrapWidth="400" String=""/>
+          <GridButton ID="PanelOK" Anchor="R,B" Offset="142,8" Size="170,32" Style="MainButton" String=""/>
+          <GridButton ID="PanelCancel" Anchor="R,B" Offset="8,8" Size="126,32" Style="MainButton" String=""/>
+        </Container>
+
+        <Label ID="Status" Anchor="L,B" Offset="6,42" Style="FontNormal12" Color0="170,190,210,255" String=""/>
+
+        <Container ID="InputArea" Anchor="L,B" Offset="0,0" Size="parent,36">
+          <Box Size="parent-130,parent" Color="10,30,50,230"/>
+          <EditBox ID="InputBox" Anchor="L,C" Offset="8,0" Size="parent-146,22" MaxLength="1000" KeepFocus="1" EditMode="1" Style="FontNormal14" Color0="230,230,235,255" Color1="16,43,67,100" CursorColor="220,220,230"/>
+          <GridButton ID="SendButton" Anchor="R,C" Offset="0,0" Size="120,34" Style="MainButton" String=""/>
+        </Container>
+      </Container>
+    </Grid>
+  </Container>
+
+  <!-- ================= Instances ================= -->
+  <!-- One row of the channel list; also used for section headings (Channels, Group chats, Leaders) -->
+  <Instance Name="ChannelInstance">
+    <Button ID="Button" Size="224,44">
+      <Box ID="Bg" Size="parent,parent" Color="20,45,75,230"/>
+      <Box ID="Sel" Size="parent,parent" Color="150,110,30,200" Hidden="1"/>
+      <Box ID="Rule" Anchor="L,B" Size="parent,1" Color="90,120,150,160"/>
+      <Label ID="Name" Anchor="L,C" Offset="10,-8" Style="FontNormal14" Color0="245,240,225,255" TruncateWidth="170" TruncatedTooltip="1"/>
+      <Label ID="Info" Anchor="L,C" Offset="10,9" Style="FontNormal12" Color0="185,195,205,255" TruncateWidth="200" TruncatedTooltip="1"/>
+      <Label ID="Unread" Anchor="R,C" Offset="10,-8" Style="FontNormal14" Color0="255,200,80,255"/>
+    </Button>
+  </Instance>
+
+  <!-- One entry of a chat: a message, an offer with its buttons, news, a turn divider... -->
+  <Instance Name="ItemInstance">
+    <Stack ID="Root" StackGrowth="Bottom" StackPadding="4" Anchor="L,T">
+      <Label ID="Author" Style="FontNormal12" Color0="240,215,140,255"/>
+      <Label ID="Quote" Style="FontNormal12" WrapWidth="680" Color0="160,160,165,255"/>
+      <Label ID="Text" Style="FontNormal14" WrapWidth="690" Color0="235,235,235,255"/>
+      <!-- MainButton draws taller than 28: room for it, so the note under the buttons stays clear -->
+      <Stack ID="Buttons" StackGrowth="Right" StackPadding="8" Anchor="L,T">
+        <GridButton ID="Yes" Size="150,36" Style="MainButton" String=""/>
+        <GridButton ID="No" Size="150,36" Style="MainButton" String=""/>
+        <GridButton ID="Other" Size="170,36" Style="MainButton" String=""/>
+      </Stack>
+      <Label ID="Note" Style="FontNormal12" Color0="170,170,170,255"/>
+    </Stack>
+  </Instance>
+
+  <!-- A diplomacy button above a leader's chat -->
+  <!-- Wide enough for "Предложить дружбу" in MainButton's font; four of them fit the chat's width -->
+  <Instance Name="ActionInstance">
+    <GridButton ID="Button" Size="180,28" Style="MainButton" String=""/>
+  </Instance>
+
+  <!-- One line of a form: a heading, a choice to tick (a resource, a city, a leader), an amount or a text field -->
+  <Instance Name="RowInstance">
+    <Container ID="Root" Size="690,30">
+      <Label ID="Caption" Anchor="L,C" Offset="6,0" Style="FontNormal14" Color0="235,235,235,255" String=""/>
+      <GridButton ID="Toggle" Anchor="L,C" Offset="0,0" Size="420,28" Style="ButtonControl" String=""/>
+      <Container ID="AmountBox" Anchor="L,C" Offset="440,0" Size="110,26">
+        <Box Size="parent,parent" Color="10,30,50,230"/>
+        <EditBox ID="Amount" Anchor="L,C" Offset="6,0" Size="parent-12,22" NumberInput="1" MaxLength="5" EditMode="1" Style="FontNormal14" Color0="230,230,235,255" Color1="16,43,67,100" CursorColor="220,220,230"/>
+      </Container>
+      <Container ID="FieldBox" Anchor="L,C" Offset="200,0" Size="480,26">
+        <Box Size="parent,parent" Color="10,30,50,230"/>
+        <EditBox ID="Field" Anchor="L,C" Offset="6,0" Size="parent-12,22" MaxLength="400" EditMode="1" Style="FontNormal14" Color0="230,230,235,255" Color1="16,43,67,100" CursorColor="220,220,230"/>
+      </Container>
+    </Container>
+  </Instance>
+
+</Context>

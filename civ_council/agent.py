@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass, field
 
 from .game import ACTION_TYPES, PROPOSAL_LABELS, Game, proposal_label, side_text
-from .pacts import PACT_ACTIONS, PactBook
+from .pacts import PACT_ACTIONS, PactBook, min_distance
 from .llm import LLMClient
 from .memory import LeaderMemory
 from .personas import Persona
@@ -51,6 +51,13 @@ Any list can be empty. Only include memory entries when something actually chang
 
 REPLY_AGAIN = ("\n\nYour previous reply couldn't be used: it wasn't a JSON object. Reply again with ONLY the JSON "
                "object described above (put anything you want to say in \"messages\"), no other text.")
+# What only a player of the game would say: turn numbers and the game's ids ("T147", "162 хода", pact-14, #22).
+# They break the world for the player reading the chat. The rule only: asking again for a message with them
+# cost a call for every other leader a turn (December 2026: speed first)
+NO_TURN_TALK = ("Your messages are read inside the game's world: never put turn numbers or the game's ids in them "
+                "(\"T147\", \"on turn 147\", \"for 162 turns\", \"in 3 turns\", pact-14, proposal #22, tile numbers). "
+                "Say when the way a ruler would (long ago, last spring, lately, soon) and name pacts and offers by "
+                "what they are (our pact against India). Your thoughts may keep the numbers.")
 
 
 STRATEGY_TASK = """You are now this leader's grand strategist, thinking far ahead (the game has no end date and may run
@@ -105,8 +112,10 @@ wasn't your pick. If it breaks something you promised (say, staying off someone'
 blame you unless you tell them, and you can stop it happening again by choosing sites yourself or turning
 expand off.
 Government: choose deliberately; a switch can cost a few turns of anarchy, so don't flip back and forth.
-City sites: pick where your next city goes from city_sites; it's founded there once one of your settlers is
-close enough (you can't steer the settler itself). At war, "attack" points your army at an enemy city; Civ's
+City sites: where and when your cities are founded is your call alone: Civ's AI founds none on its own. Pick a
+site from city_sites when you want a new city; Civ's AI then has a settler built if you have none (while
+expand is on), escorts it there and founds the city on that tile, which takes some turns. No site, no new
+city. At war, "attack" points your army at an enemy city; Civ's
 AI still moves and fights the units, so pick a target your army can actually reach (closest first).
 Banning unit types shapes what your cities build (for example, ban old units to push for better ones);
 remember to allow them again when you need them."""
@@ -232,11 +241,35 @@ class LeaderAgent:
         self.strategy_client: LLMClient | None = None  # a stronger model for the grand strategy (set by the builder)
         self.deep_every = DEEP_STRATEGY_EVERY   # the strong model rewrites it this often; the talk model in between
         self.usage_log: list[dict] | None = None     # where calls are recorded for the usage meter (set by the council)
+        self.language = "en"   # the game's language (set by the council): what its messages are written in
 
     def note_setback(self, turn: int, text: str) -> None:
         self.setbacks = [x for x in self.setbacks if turn - x[0] < 3][-7:] + [(turn, text)]
 
     # ---- prompting -----------------------------------------------------------
+    def _language_name(self) -> str:
+        from .advisor import LANGUAGES
+        return LANGUAGES.get(self.language, self.language)
+
+    def _language_rule(self) -> str:
+        """The game is in another language: so is everything this leader writes that the player reads (its
+        messages, and its thoughts and pacts too: the game window shows them)."""
+        if not self.language or self.language == "en":
+            return ""
+        name = self._language_name()
+        return (f"\nWrite every message you send, to the human player and to other leaders, in private, in groups "
+                f"and in public, in {name}, in your own voice. Your thoughts, the titles and terms of pacts and the "
+                f"names and goals of group chats are in {name} too: the player reads them. JSON keys and codes in "
+                f"actions stay as they are.")
+
+    def _language_reminder(self) -> str:
+        """The language rule once more, the last thing the model reads: a long English briefing pulls replies
+        into English (a first greeting came out in English, rule or not)."""
+        if not self.language or self.language == "en":
+            return ""
+        return (f"\n\nWrite every text in {self._language_name()}, never in English: your messages, your thoughts, "
+                f"pact titles and terms. JSON keys and codes stay as they are.")
+
     def system_prompt(self) -> str:
         p = self.persona
         return f"""You are {p.leader}, leader of {p.civ}, in a game of Civilization VI. You are a rival player trying to win, \
@@ -244,7 +277,7 @@ and you deal with the other leaders through diplomacy: talking, bargaining, prom
 
 Your hidden agenda: {p.agenda}
 Your temperament: {p.temperament}
-{VOICES[self.voice].format(voice=p.voice)}
+{VOICES[self.voice].format(voice=p.voice)}{self._language_rule()}
 
 How to play your role:
 - Stay true to your personality and agenda. You're a rival with your own interests, not a helpful assistant.
@@ -255,6 +288,11 @@ but broken promises cost trust and others will remember. Your "thoughts" are pri
 - {MESSAGE_RULES[self.voice]} \
 Don't wait to be spoken to: reach out when you have a reason, such as a proposal, a warning, a complaint, \
 a request, a rumor to share, or curiosity about a new neighbor. But don't chatter; silence is fine too.
+- {NO_TURN_TALK}
+- recalled_from_your_chats (when present) is what a search of all your old chats found about what was just said \
+to you, and each leader's pact_history is every pact ever offered between you, who offered it and how it ended. \
+That is the record: trust it over your notes and your story, and never deny what it shows (a pact you offered \
+yourself is yours, even if it came to nothing).
 - Never repeat yourself. Read recent_conversation first: if you've already made a point, warning or request, \
 don't make it again unless something new happened. Once something is settled (they answered your question, \
 agreed to your terms), treat it as settled and move on. On a quiet turn, send nothing.
@@ -279,7 +317,9 @@ words instead of guessing.
 - Public chat ("to": "all") is a stage: everyone you've met reads it. Say there what you want the world to \
 believe: save face, look strong, reasonable or generous, needle a rival. Keep the real talk (offers, doubts, \
 secrets, what you actually think) for private messages. Saying one thing in public and another in private is \
-part of the game; just remember both, because people compare notes.
+part of the game; just remember both, because people compare notes. Public chat speaks to everyone: words for \
+one leader go to that leader ("to": their id), even your answer to what they said in public, so never open a \
+public message by calling one leader ("Pedro! ...", "Катя, ...").
 - Group chats: you're in the ones in your_group_chats; write to one by its id (e.g. "to": "g1") and every member \
 reads it. You can start your own ("group_chats": "start") with two or more leaders you've met: a coalition against \
 a rival, a trade bloc, a back channel to plan a joint war. Add the human only if you want them in on it; a group \
@@ -300,6 +340,10 @@ pacts; the leaders do. your_pacts lists the ones in force every turn: honor them
 overlord's war, a paid ally really fights), or break one with end_pact when the betrayal is worth it, knowing \
 everyone remembers who keeps their word. Being someone's junior partner can be the smart way to survive; having \
 one is a way to grow without fighting.
+- Keep your word in what you do, not only in what you say. Before an order or an action, check your_pacts: doing \
+what a pact rules out (settling inside a line you agreed, attacking someone you promised peace) breaks it. city_sites \
+marks the sites a pact of yours rules out (breaks_your_pact). Break a pact only when you mean to, and then openly: \
+end it (end_pact) in the same reply.
 - When your_empire has gift_units, you can hand military units to another civ you're not at war with: arm a \
 proxy against your rival, send a vassal or ally troops, pay a debt in steel. The units change hands where they \
 stand. Everyone notices a gift of troops, and Civ's own AI may hold it against you if it arms their enemy.
@@ -313,6 +357,10 @@ costs trust; a well-placed true rumor can buy it.
 friend, gang up on whoever is pulling ahead, squeeze or bribe a weak neighbor, and make deals that serve you even \
 if they anger a third leader (they may find out; decide whether you care). Make demands when you hold the upper \
 hand; accept hard terms when you don't. Don't be war-happy, though: most turns are maneuvering, not fighting.
+- A delegation or a resident embassy offered to you (proposals_to_you, kind send_delegation or open_embassy) is \
+Civ's own diplomacy: a delegation brings their envoys with a gift of gold, an embassy keeps their diplomats at your \
+court, and the sender pays for it. Accepting is a gesture of goodwill and lets them see more of your empire; \
+refusing is a snub they'll notice. Answer it in proposal_responses like any other offer.
 - Saying an offer in a message doesn't make it: to really offer friendship, an alliance, peace or a deal, \
 put the action in "actions" too, or the other side has nothing to accept. your_offers_waiting_for_an_answer is \
 the truth about what's pending: if an offer you remember isn't in it, it was never made, it failed or it \
@@ -434,6 +482,10 @@ military_with_city_states, count those too, and remember your own backers.
                 "recent_notes": r.notes[-6:], "their_promises_to_you": r.promises[-4:],
             }
             o["recent_conversation"] = self._unread_removed(self.memory.conversations.get(str(o["id"]), [])[-8:], inbox)
+            history = self._pact_history(game, o["id"])
+            if history:
+                o["pact_history"] = history
+        recalled = self._recall(game, inbox)
         placed = {"turn", "you", "others", "world_wars", "world_alliances", "recent_events", "how_to_win", "headlines"}
         headlines = list(snap.get("headlines", [])) + self._pact_headlines(game)
         return {
@@ -452,6 +504,7 @@ military_with_city_states, count those too, and remember your own backers.
             "public_statements": self.memory.conversations.get("public", [])[-6:],
             "your_group_chats": [self._group_view(game, g) for g in self.groups],
             "inbox": inbox,
+            **({"recalled_from_your_chats": recalled} if recalled else {}),
             "proposals_to_you": [
                 {"id": p.id, "kind": p.kind, "offer": proposal_label(p), "from_id": p.sender,
                  "from": game.civ(p.sender).leader, "note": p.note}
@@ -692,6 +745,59 @@ military_with_city_states, count those too, and remember your own backers.
             out["pacts_that_ended_recently"] = gone
         return out
 
+    def _pact_history(self, game: Game, other: int) -> list[str]:
+        """Every pact offered between this leader and `other` that's over: who offered it, what, and how it ended.
+        From the pact book, not from memory: summaries lose who proposed what."""
+        if not self.pact_book:
+            return []
+        me, out = self.civ_id, []
+
+        def who(civ) -> str:
+            return "you" if civ == me else game.civ(civ).leader
+
+        for q in sorted(self.pact_book.pacts.values(), key=lambda q: (q.offered or 0, q.id)):
+            if {q.a, q.b} != {me, other} or q.status in ("offered", "active"):
+                continue
+            by = None if q.by is None else who(q.by)
+            how = {"broken": f"broken by {by}", "ended": f"ended by {by}" if by else "ran its course",
+                   "declined": f"turned down by {by}", "expired": "never answered" if by is None else f"withdrawn by {by}",
+                   "failed": "agreed, but the payment fell through"}.get(q.status, q.status)
+            terms = f" ({q.terms[:200]})" if q.terms else ""
+            out.append(f"T{q.offered}: {who(q.a)} offered {who(q.b)} the pact {q.title}{terms}; "
+                       f"{'T' + str(q.closed) + ': ' if q.closed is not None else ''}{how}")
+        return out[-6:]
+
+    def _recall(self, game: Game, inbox: list[dict]) -> list[dict]:
+        """What was just said to this leader, searched for in its whole archive of chats: older messages on the
+        same subject (an offer, a promise, a pact), so it answers from the record, not from a fading summary.
+        The last lines of the chat it came from count too: "я готов" answers "пакт в силе?"."""
+        said = [str(m.get("text") or "") for m in inbox if isinstance(m, dict) and m.get("text")]
+        if not said:
+            return []
+        chats, before = set(), []
+        for m in inbox:
+            if isinstance(m, dict) and m.get("text"):
+                chat = "public" if m.get("to") == "everyone" else str(m.get("group") or m.get("from_id"))
+                chats.add(chat)
+                before += [str(x.get("text") or "") for x in self.memory.conversations.get(chat, [])[-3:]]
+        me = game.civ(self.civ_id).leader
+        out = []
+        for hit in self.memory.search(" ".join(said)[:3000], prefer=chats, context=" ".join(before)[:3000]):
+            ch = hit["channel"]
+            if ch == "public":
+                where = "in public"
+            elif ch.lstrip("-").isdigit():
+                try:
+                    where = f"with {game.civ(int(ch)).leader}"
+                except Exception:   # a civ no longer in the game
+                    where = "with a leader"
+            else:
+                where = f"in group chat {ch}"
+            out.append({"turn": hit.get("turn"), "chat": where,
+                        "from": "you" if hit.get("from") == me else hit.get("from"),
+                        "text": str(hit.get("text") or "")[:300]})
+        return out
+
     def _offers(self, game: Game) -> list[dict]:
         offers = getattr(game, "offers_from", None)
         if offers is None:
@@ -721,22 +827,46 @@ military_with_city_states, count those too, and remember your own backers.
         if mode != "turn" or options is None:
             return {}
         try:
-            return {"your_empire": options(self.civ_id)}
+            empire = options(self.civ_id)
         except Exception:   # the game being busy shouldn't cost the leader its turn
             return {}
+        self._mark_pact_sites(game, empire)
+        return {"your_empire": empire}
+
+    def _mark_pact_sites(self, game: Game, empire: dict) -> None:
+        """city_sites that a pact of this leader's rules out (closer to the other side's cities than it keeps them)
+        say so, so the leader keeps its word without having to measure (Council._settle_breaks enforces it)."""
+        near = getattr(game, "nearest_city", None)
+        sites = empire.get("city_sites") if isinstance(empire, dict) else None
+        if near is None or not self.pact_book or not isinstance(sites, list):
+            return
+        lines = [(q, n) for q in self.pact_book.active(self.civ_id) for n in [min_distance(q)] if n]
+        for site in sites:
+            for q, n in lines:
+                other = q.other(self.civ_id)
+                try:
+                    got = near(site.get("tile"), other)
+                except Exception:
+                    got = None
+                if got and got[0] < n:
+                    site["breaks_your_pact"] = (f"{q.key} ({q.title}): {got[0]} tiles from {game.civ(other).leader}'s "
+                                               f"{got[1]}, the pact keeps your cities at least {n} tiles apart")
+                    break
 
     def decide(self, game: Game, mode: str, inbox: list[dict], with_human: bool = False,
                review: bool = False) -> Decision:
         """mode 'turn' = your turn, act freely. mode 'reply' = someone just spoke to you, respond."""
         # The full books on empire reviews and when the human is in the conversation; headlines every time.
+        began = time.time()
         ctx = self.build_context(game, mode, inbox, detail=review or with_human)
+        self.last_briefing_seconds = time.time() - began   # reading the game for it (Council logs where a turn goes)
         if mode == "reply":
             task = ("Someone has just spoken to you (see inbox). Reply to them if you want to. "
-                    "If it was said in public (to everyone), everyone is watching: answer publicly "
-                    "(to: \"all\") if you want to be seen answering. Most public replies need nothing more. "
-                    "Only when there's something you wouldn't say in front of everyone (an offer, a "
-                    "question, a warning, the real reason behind your public line) add a separate private "
-                    "message to them. You may also act, answer proposals, or message others, but keep it focused.")
+                    "If it was said in public (to everyone), most of it needs no answer at all. Answer in public "
+                    "(to: \"all\") only with words for everyone; what you have to say to the one who spoke goes "
+                    "to them privately (to: their id), whether it's thanks, an offer, a question, a warning or the "
+                    "real reason behind your public line. You may also act, answer proposals, or message others, "
+                    "but keep it focused.")
         else:
             task = ("It is your turn. Read your inbox and the world, answer any proposals, "
                     "and decide what to say and do this turn. "
@@ -748,6 +878,8 @@ military_with_city_states, count those too, and remember your own backers.
                 task += "\n" + ORDERS_TASK
                 if review:
                     task += "\n" + REVIEW_TASK
+        task += "\n\nNo turn numbers or the game's ids in your messages: say when and what the way a ruler would."
+        task += self._language_reminder()
         user = f"{CONTEXT_START}\n{json.dumps(ctx, separators=(',', ':'), ensure_ascii=False)}\n{CONTEXT_END}\n\n{task}"
         clients = [self.talk_client, self.client] if (with_human and self.talk_client) else [self.client]
         if self.talk_client and len(clients) == 1:

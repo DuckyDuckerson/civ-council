@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Mod id="6bb27c6c-cdec-4af8-8581-d0827c689814" version="1">
+	<Properties>
+		<Name>Civ Council</Name>
+		<Teaser>Chat with the Claude leaders of Civ Council without leaving the game.</Teaser>
+		<Description>The Civ Council window inside Civ 6: World, World News, your advisor, group chats and a chat with every leader you have met, with their offers. Civ's own AI starts no wars: the Civ Council leaders decide on war. Next Turn waits while the leaders and your advisor think about your turn. Needs Civ Council running (play.command) and EnableTuner 1.</Description>
+		<Authors>Civ Council</Authors>
+		<CompatibleVersions>2.0</CompatibleVersions>
+		<AffectsSavedGames>0</AffectsSavedGames>
+	</Properties>
+	<ActionCriteria>
+		<!-- Civ's own games only: the scenarios bring Action Panels of their own -->
+		<Criteria id="CivCouncil_StandardRules">
+			<RuleSetInUse>RULESET_STANDARD,RULESET_EXPANSION_1,RULESET_EXPANSION_2</RuleSetInUse>
+		</Criteria>
+	</ActionCriteria>
+	<InGameActions>
+		<UpdateDatabase id="CivCouncil_WarByLeaders">
+			<Properties>
+				<LoadOrder>1000</LoadOrder>
+			</Properties>
+			<File>Data/CivCouncil_WarByLeaders.sql</File>
+		</UpdateDatabase>
+		<ImportFiles id="CivCouncil_Import">
+			<File>UI/CivCouncil.lua</File>
+			<File>UI/CivCouncil.xml</File>
+			<File>UI/ActionPanel_CivCouncil.lua</File>
+		</ImportFiles>
+		<AddUserInterfaces id="CivCouncil_UI">
+			<Properties>
+				<Context>InGame</Context>
+			</Properties>
+			<File>UI/CivCouncil.xml</File>
+		</AddUserInterfaces>
+		<!-- Next Turn waits for the council: the expansion's own Action Panel with one check added. Loaded after
+		     the expansion's replacement (which has no load order) so this one is used; it includes that one. -->
+		<ReplaceUIScript id="CivCouncil_NextTurnWaits" criteria="CivCouncil_StandardRules">
+			<Properties>
+				<LoadOrder>12000</LoadOrder>
+				<LuaContext>ActionPanel</LuaContext>
+				<LuaReplace>UI/ActionPanel_CivCouncil.lua</LuaReplace>
+			</Properties>
+		</ReplaceUIScript>
+	</InGameActions>
+	<Files>
+		<File>Data/CivCouncil_WarByLeaders.sql</File>
+		<File>UI/CivCouncil.lua</File>
+		<File>UI/CivCouncil.xml</File>
+		<File>UI/ActionPanel_CivCouncil.lua</File>
+	</Files>
+</Mod>

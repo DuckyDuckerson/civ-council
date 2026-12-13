@@ -244,7 +244,7 @@ def test_you_can_offer_a_leader_a_deal_and_they_answer_it():
         time.sleep(0.02)
     mine = [e for e in c.entries if e["channel"] == 1]
     assert mine[0]["text"] == "📜 Deal offer #1: I give 30 gold; you give 50 gold. fair?"
-    assert any(e["kind"] == "treaty" and "made a deal" in e["text"] for e in mine)
+    assert any(e["kind"] == "treaty" and e["text"].startswith("Deal #1 done: you give 30 gold; ") for e in mine)
     assert (c.game.civ(0).gold, c.game.civ(1).gold) == (120, 60)
 
 
@@ -492,7 +492,7 @@ def _signs_group_pacts(extra=None):
 
 def _wait(server):
     for _ in range(200):
-        if server.pending == 0:
+        if server.pending == 0 and server.advisor_pending == 0:   # the advisor has a worker of its own
             return
         time.sleep(0.02)
 
@@ -717,7 +717,7 @@ def test_the_advisor_gives_its_picks_each_turn_next_to_civs():
     [card] = [e for e in c.entries if e["channel"] == "advisor" and e["kind"] == "picks"]
     assert card["text"] == "Get walls up before Montezuma arrives."
     assert card["picks"]["research"]["pick"] == "Masonry" and card["picks"]["cities"][0]["build"] == "Ancient Walls"
-    assert notes and "research Masonry" in notes[0][2] and "London: Ancient Walls" in notes[0][2]
+    assert notes and "Research: Masonry" in notes[0][2] and "London: Ancient Walls" in notes[0][2]
     assert c.advisor.last_picks == card["picks"]
     c.advisor.client._fn = lambda s, m: "not json"                       # a bad answer: no card, no harm
     assert c.advisor_picks() is None
@@ -741,10 +741,10 @@ def test_you_chat_with_the_advisor_from_the_browser_and_can_turn_it_off():
 def test_models_can_be_switched_from_the_browser_and_are_saved_with_the_game(tmp_path):
     from civ_council.web import Server
     made = []
-    def factory(model, timeout=None):
+    def factory(model, timeout=None, think=True):
         client = ScriptedClient(lambda s, m: "{}", name=f"claude-code:{model}")
         client.timeout = timeout
-        made.append((model, timeout))
+        made.append((model, timeout, think))
         return client
     c, _ = _with_advisor(lambda s, m: PICKS)
     c.llm_factory, c.memory_dir = factory, tmp_path
@@ -757,7 +757,9 @@ def test_models_can_be_switched_from_the_browser_and_are_saved_with_the_game(tmp
     assert len({id(a.client) for a in c.agents.values()}) == len(c.agents)     # each leader its own client
     assert server.handle("/api/settings", {"talk": "gpt"})["ok"] is False
     assert server.handle("/api/settings", {"talk": "haiku"}) == {"ok": True}
-    assert ("haiku", 45) in made                                                # you're waiting on talk: a timeout
+    assert ("haiku", 45, False) in made                                         # you're waiting on talk: a timeout
+    assert ("sonnet", None, False) in made                     # the leaders don't think first: faster turns
+    assert any(m == "opus" and think for m, _, think in made)  # the advisor's chat thinks as your settings say
     _wait(server)
     c.save_memories(tmp_path)
     again, _ = _with_advisor(lambda s, m: "{}")

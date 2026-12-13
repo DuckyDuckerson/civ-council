@@ -8,6 +8,7 @@ both leaders' briefings while it lasts.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -16,6 +17,19 @@ OFFER_TURNS = 3            # an offer waits this long for an answer
 MAX_TITLE, MAX_TERMS = 60, 500
 MAX_TURNS = 1000           # "turns": None means it lasts until someone ends it
 RECENT = 5                 # how long an ended pact stays in the briefing
+
+
+# A pact's words about how far apart the two keep their cities ("не селиться ближе 10 клеток", "no city within
+# 8 tiles of each other's"): the leaders' settle orders keep to it (Council: _settle_breaks)
+DISTANCE = re.compile(r"(\d{1,2})\s*(?:клет|плит|тайл|гекс|hex|tile)", re.I)
+ABOUT_LAND = re.compile(r"сел|город|границ|settl|cit(?:y|ies)|border", re.I)
+
+
+def min_distance(p) -> int | None:
+    """The tiles a pact keeps between the two sides' cities, if its title or terms say so (else None)."""
+    text = f"{getattr(p, 'title', '')} {getattr(p, 'terms', '')}"
+    m = DISTANCE.search(text)
+    return int(m.group(1)) if m and ABOUT_LAND.search(text) else None
 
 
 def pact_key(pid: int) -> str:

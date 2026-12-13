@@ -26,10 +26,17 @@ ACTION_TYPES = {
     "break_alliance",
     "propose_deal",        # gold deal: proposal, or a gift (nothing asked back) that goes through at once
     "gift_units",          # hand units over (real game with the Gift It To Me mod)
+    "send_delegation",     # proposal: Civ's delegation (25 gold, paid if they accept), before Diplomatic Service
+    "open_embassy",        # proposal: Civ's resident embassy (50 gold, paid if they accept), needs Diplomatic Service
 }
-PROPOSAL_ACTIONS = {"make_peace", "propose_friendship", "propose_alliance", "propose_deal"}
+PROPOSAL_ACTIONS = {"make_peace", "propose_friendship", "propose_alliance", "propose_deal", "send_delegation",
+                    "open_embassy"}
 PROPOSAL_LABELS = {"make_peace": "peace", "propose_friendship": "friendship", "propose_alliance": "an alliance",
-                   "propose_deal": "a deal"}
+                   "propose_deal": "a deal", "send_delegation": "a delegation", "open_embassy": "a resident embassy"}
+# Civ's diplomatic access (DiplomaticActions.xml): what it costs the sender, and the receiver may say no
+ACCESS_COSTS = {"send_delegation": 25, "open_embassy": 50}
+ACCESS_DONE = {"send_delegation": "sent a delegation to", "open_embassy": "opened an embassy with"}
+ACCESS_HAVE = {"send_delegation": "a delegation", "open_embassy": "an embassy"}
 MAX_DEAL_GOLD = 2000
 DEAL_NUMBERS = ("gold", "gold_per_turn", "favor")
 CITY_NAME_RE = re.compile(r"^[^\"\\|\n\r]{1,40}$")
@@ -110,6 +117,14 @@ def deal_terms(action: dict) -> tuple[dict | None, str]:
     return {"give": give, "ask": ask}, ""
 
 
+RESOURCE_NAMES: dict[str, str] = {}   # RESOURCE_X -> its name in the game's language (the real game fills it in)
+
+
+def resource_name(key: str) -> str:
+    """A resource as the game names it, in its language; else from its type (RESOURCE_IVORY -> Ivory)."""
+    return RESOURCE_NAMES.get(key) or key.removeprefix("RESOURCE_").replace("_", " ").title()
+
+
 def side_text(side: dict) -> str:
     parts = []
     if side.get("gold"):
@@ -117,7 +132,7 @@ def side_text(side: dict) -> str:
     if side.get("gold_per_turn"):
         parts.append(f"{side['gold_per_turn']} gold per turn")
     for name, n in side.get("resources", {}).items():
-        label = name.removeprefix("RESOURCE_").replace("_", " ").title()
+        label = resource_name(name)
         parts.append(f"{label} x{n}" if n > 1 else label)
     if side.get("favor"):
         parts.append(f"{side['favor']} diplomatic favor")
@@ -223,6 +238,7 @@ class MockGame:
     _proposals: dict[int, Proposal] = field(default_factory=dict)
     _ids: itertools.count = field(default_factory=lambda: itertools.count(1))
     events: list[str] = field(default_factory=list)
+    _access: set[tuple[str, int, int]] = field(default_factory=set)   # (send_delegation/open_embassy, from, to)
 
     def __post_init__(self) -> None:
         self._rng = random.Random(self.seed)
@@ -353,6 +369,13 @@ class MockGame:
                                       f"{deal_summary(terms, me.leader, them.leader)} (proposal #{p.id}).", p.id)
 
         # Proposals need the other side to say yes.
+        if kind in ACCESS_COSTS:
+            if cur == WAR:
+                return ActionResult(False, "not while at war")
+            if (kind, actor, target) in self._access:
+                return ActionResult(False, f"you already have {ACCESS_HAVE[kind]} there")
+            if me.gold < ACCESS_COSTS[kind]:
+                return ActionResult(False, f"{PROPOSAL_LABELS[kind]} costs {ACCESS_COSTS[kind]} gold")
         if kind == "make_peace" and cur != WAR:
             return ActionResult(False, "not at war")
         if kind == "propose_friendship" and cur != PEACE:
@@ -368,6 +391,12 @@ class MockGame:
 
     def pending_proposals(self, target: int) -> list[Proposal]:
         return [p for p in self._proposals.values() if p.target == target]
+
+    def access(self, civ_id: int) -> dict:
+        """Where this civ has a delegation or an embassy (the practice world has no civics: delegations only)."""
+        return {"diplomatic_service": False,
+                "delegations_at": sorted(b for k, a, b in self._access if a == civ_id and k == "send_delegation"),
+                "embassies_at": sorted(b for k, a, b in self._access if a == civ_id and k == "open_embassy")}
 
     def trade_options(self, civ_id: int) -> dict:
         """What this civ could put in a deal with each other civ (the practice world only trades gold)."""
@@ -398,6 +427,13 @@ class MockGame:
             a.gold += ask - give
             b.gold += give - ask
             return self._log(f"{a.label} and {b.label} made a deal: {deal_summary(p.terms, a.leader, b.leader)}.")
+        if p.kind in ACCESS_COSTS:
+            cost = ACCESS_COSTS[p.kind]
+            if a.gold < cost:
+                return ActionResult(False, f"{b.leader} agreed, but {a.leader} can't pay the {cost} gold any more")
+            a.gold -= cost
+            self._access.add((p.kind, a.id, b.id))
+            return self._log(f"{a.label} {ACCESS_DONE[p.kind]} {b.label}.")
         new = {"make_peace": PEACE, "propose_friendship": FRIENDS, "propose_alliance": ALLIED}[p.kind]
         self._set(p.sender, p.target, new)
         self._denounced.discard((p.sender, p.target))
