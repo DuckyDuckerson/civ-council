@@ -28,13 +28,15 @@ import sys
 import zlib
 import threading
 import time
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).parent))
-from civ_council.game import (ACTION_TYPES, CITY_NAME_RE, ALLIED, FRIENDS, PEACE, PROPOSAL_ACTIONS,  # noqa: E402
+from civ_council.game import (ACCESS_COSTS, ACCESS_DONE, ACTION_TYPES, CITY_NAME_RE, ALLIED, FRIENDS, PEACE,  # noqa: E402
+                              PROPOSAL_ACTIONS, RESOURCE_NAMES, resource_name,
                               PROPOSAL_LABELS, WAR, ActionResult, Civ, Proposal, deal_summary, deal_terms,
                               is_gift, side_text)
 from tuner import Tuner  # noqa: E402
@@ -49,6 +51,23 @@ class LuaFailed(RuntimeError):
 
 
 # ---- connection -----------------------------------------------------------------------
+# A UI state's number can change while the game runs: the number found when connecting then names another
+# context. In December 2026 the leader-screen hook (QUIET_LUA) went on running in AdvisorPopup as well as in
+# InGame, and that stale copy kept showing a leader screen that had closed, which then couldn't be closed. So
+# UI Lua first checks which context it is running in, and the link finds the states again if it's the wrong one.
+MOVED = "CC_WRONG_STATE"
+
+
+def in_state(name: str, lua: str) -> str:
+    """`lua`, to run only in the UI context `name` (its ContextPtr:GetID()); elsewhere it prints MOVED and stops."""
+    return (f'do local ok, id = pcall(function() return ContextPtr:GetID() end) '
+            f'if not ok or id ~= "{name}" then print("{MOVED}|" .. tostring(id)) return end end\n' + lua)
+
+
+def _moved(out: str) -> bool:
+    return any(line.startswith(MOVED) for line in out.splitlines()[:1])
+
+
 class Link:
     """One tuner connection shared by all threads. Reconnects and re-finds the Lua states as needed."""
 
@@ -60,6 +79,13 @@ class Link:
         self._gc: int | None = None
         self._ui: int | None = None
         self._lock = threading.Lock()
+        self.time_by: dict[str, list] = {}   # Lua snippet -> [calls, seconds] since take_time(): where reads go
+
+    def take_time(self) -> dict[str, list]:
+        """The game's time by Lua snippet since the last take (one tuner channel: every read waits its turn)."""
+        with self._lock:
+            out, self.time_by = self.time_by, {}
+        return out
 
     def _open(self) -> None:
         try:
@@ -85,21 +111,61 @@ class Link:
     def run(self, lua: str, ui: bool = False) -> list[str]:
         """Run Lua in GameCore (or InGame for read-only UI queries) and return its printed lines.
 
-        Retries once on a dropped connection.
+        Retries once on a dropped connection, and once when the InGame state has moved (see in_state).
         """
         with self._lock:
+            began = time.time()
             for attempt in (1, 2):
                 try:
                     if self._t is None:
                         self._open()
                     if ui and self._ui is None:
                         raise GameNotReady("The game's InGame Lua state isn't available.")
-                    out = self._t.run(self._ui if ui else self._gc, lua)
+                    out = self._t.run(self._ui if ui else self._gc, in_state("InGame", lua) if ui else lua)
+                    if ui and _moved(out):
+                        self._t.close()
+                        self._t = None   # the states were numbered again: find them again
+                        if attempt == 2:
+                            raise GameNotReady("The game's InGame Lua state moved; finding it again.")
+                        continue
                     break
                 except (ConnectionError, OSError):
                     self._t = None
                     if attempt == 2:
                         raise GameNotReady("Lost the connection to Civ 6.") from None
+            spent = self.time_by.setdefault(snippet_name(lua), [0, 0.0])
+            spent[0] += 1
+            spent[1] += time.time() - began
+        return self._lines(out)
+
+    def run_in(self, state: str, lua: str) -> list[str] | None:
+        """Run Lua in another Lua state, by name (a mod's own UI context, e.g. CivCouncil's window).
+
+        None if the game has no state by that name. Errors are handled as in run().
+        """
+        with self._lock:
+            for attempt in (1, 2):
+                try:
+                    if self._t is None:
+                        self._open()
+                    index = self._t.index_of(state)
+                    if index is None:
+                        return None
+                    out = self._t.run(index, in_state(state, lua))
+                    if _moved(out):
+                        self._t.close()
+                        self._t = None   # the states were numbered again: find them again
+                        if attempt == 2:
+                            raise GameNotReady(f"The game's {state} Lua state moved; finding it again.")
+                        continue
+                    break
+                except (ConnectionError, OSError):
+                    self._t = None
+                    if attempt == 2:
+                        raise GameNotReady("Lost the connection to Civ 6.") from None
+        return self._lines(out)
+
+    def _lines(self, out: str) -> list[str]:
         lines = out.splitlines()
         for line in lines:
             if line.startswith("[Lua error]"):
@@ -206,6 +272,19 @@ end
 """
 
 TURN_LUA = 'print("NOW|" .. Game.GetCurrentGameTurn() .. "|" .. tostring(Players[Game.GetLocalPlayer()]:IsTurnActive()))'
+
+# The types the leaders' orders name (TECH_X, CIVIC_X, UNIT_X, ...) as the game names them, in its language: for the
+# orders lines the game window shows (words.localize_orders)
+TYPE_NAMES_LUA = r"""
+local function esc(s) return (string.gsub(tostring(s or ""), "[|\n]", "/")) end
+for _, t in ipairs({ {"Technologies", "TechnologyType"}, {"Civics", "CivicType"}, {"Units", "UnitType"},
+                     {"Governments", "GovernmentType"}, {"Districts", "DistrictType"} }) do
+  for row in GameInfo[t[1]]() do
+    local ok, name = pcall(function() return Locale.Lookup(row.Name) end)
+    if ok and name ~= nil and name ~= "" then print("TN|" .. row[t[2]] .. "|" .. esc(name)) end
+  end
+end
+"""
 
 # One snippet per action. A and B are filled in as integers; the snippet prints RES|ok|message or RES|no|reason.
 ACTION_LUA = {
@@ -583,24 +662,15 @@ FIGHT_TURNS = 3      # leaders hear about fights from this many turns back
 
 # InGame (read-only): ages, era score and city loyalty only exist on the UI side (GameCore has no HasDarkAge).
 AGES_LUA = LUA_COMMON + r"""
-local eras = Game.GetEras()
 local function try(f) local ok, v = pcall(f) if ok then return v end return nil end
+-- Eras and their ages come with Rise and Fall: without it Game.GetEras is nil, and the rest of this read still counts
+local eras = try(function() return Game.GetEras() end)
 print("ERANEXT|" .. tostring(try(function() return eras:GetNextEraCountdown() end) or 0))
 -- How this game can be won (the game setup's victory types; VICTORY_DEFAULT = last civ standing).
 for row in GameInfo.Victories() do
   if try(function() return Game.IsVictoryEnabled(row.VictoryType) end) then print("VIC|" .. row.VictoryType) end
 end
--- Treaty timers (Civ's own math in DiplomacyActionView: friendship lasts GetDenounceTimeLimit turns).
-local alive = PlayerManager.GetAliveMajorIDs()
-print("FRLIMIT|" .. tostring(try(function() return Game.GetGameDiplomacy():GetDenounceTimeLimit() end) or 30))
-for _, a in ipairs(alive) do for _, b in ipairs(alive) do if a < b then
-  local d = Players[a]:GetDiplomacy()
-  local st = try(function() return GameInfo.DiplomaticStates[Players[a]:GetDiplomaticAI():GetDiplomaticStateIndex(b)].StateType end)
-  if st == "DIPLO_STATE_DECLARED_FRIEND" or st == "DIPLO_STATE_ALLIED" then
-    print(table.concat({"TREATY", a, b, st, tostring(try(function() return d:GetDeclaredFriendshipTurn(b) end) or -1),
-      tostring(try(function() return d:GetAllianceTurnsUntilExpiration(b) end) or -1)}, "|"))
-  end
-end end end
+local alive = PlayerManager.GetAliveMajorIDs()   -- (friendship timers: TREATY_LUA, a read of its own)
 -- Favor per turn, grievances, amenities, war weariness and production (probe 9: InGame only)
 for row in GameInfo.Eras() do print("ERANAME|" .. row.Index .. "|" .. esc(txt(row.Name))) end
 for _, a in ipairs(alive) do
@@ -867,10 +937,37 @@ CC_DISASTERS = {}
 # leader screen closes sessions (DiplomacyManager.CloseSession). Kept: first meetings, war declarations and
 # defeats, anything inside a session that began with a greeting (that's you opening a leader's screen), and
 # replies to your own proposals. QUIET switches it on or off; each read prints and clears what was closed.
+# InGame (read-only): friendship and alliance timers, as Civ's DiplomacyActionView works them out (friendship lasts
+# GetDenounceTimeLimit turns). Its own read: one failing extra (ages, loyalty) mustn't take these with it.
+TREATY_LUA = r"""
+local function try(f) local ok, v = pcall(f) if ok then return v end return nil end
+local alive = PlayerManager.GetAliveMajorIDs()
+print("FRLIMIT|" .. tostring(try(function() return Game.GetGameDiplomacy():GetDenounceTimeLimit() end) or 30))
+-- The state is asked of the AI side of a pair, as Civ's DiplomacyActionView does (a human has no diplomatic AI to ask).
+local function bond(x, y)
+  local st = try(function() return GameInfo.DiplomaticStates[Players[x]:GetDiplomaticAI():GetDiplomaticStateIndex(y)].StateType end)
+  return (st == "DIPLO_STATE_DECLARED_FRIEND" or st == "DIPLO_STATE_ALLIED") and st or nil
+end
+local function known(v) return v ~= nil and v >= 0 end
+for _, a in ipairs(alive) do for _, b in ipairs(alive) do if a < b then
+  local st = bond(a, b) or bond(b, a)
+  if st ~= nil then
+    local da, db = Players[a]:GetDiplomacy(), Players[b]:GetDiplomacy()
+    local since = try(function() return da:GetDeclaredFriendshipTurn(b) end)
+    if not known(since) then since = try(function() return db:GetDeclaredFriendshipTurn(a) end) end
+    local left = try(function() return da:GetAllianceTurnsUntilExpiration(b) end)
+    if not known(left) then left = try(function() return db:GetAllianceTurnsUntilExpiration(a) end) end
+    print(table.concat({"TREATY", a, b, st, tostring(since or -1), tostring(left or -1)}, "|"))
+  end
+end end end
+print("TREATYOK|ok")
+"""
+
 QUIET_LUA = r"""
 if CC_QUIETED == nil then CC_QUIETED = {} end
 if CC_SESSIONS == nil or #CC_QUIETED > 400 then CC_SESSIONS = {} end
 CC_QUIET_ON, CC_BLOCK_SCREEN = QUIET, BLOCK
+CC_QUIET_VERSION = 2   -- QUIET_CHECK_LUA puts it back in a game still running an older one
 CC_ON_STATEMENT = function(fromPlayer, toPlayer, kVariants)
   pcall(function()
     local me = Game.GetLocalPlayer()
@@ -880,11 +977,13 @@ CC_ON_STATEMENT = function(fromPlayer, toPlayer, kVariants)
     local sid = kVariants.SessionID
     local t = DiplomacyManager.GetKeyName(kVariants.StatementType) or ""
     local sub = DiplomacyManager.GetKeyName(kVariants.StatementSubType) or ""
-    if CC_SESSIONS[sid] == nil then   -- who opened it: a first meeting, you (a greeting), or the AI
-      CC_SESSIONS[sid] = t:find("FIRST_MEET") and "keep" or ((fromPlayer == me or t:find("GREETING")) and "you" or "ai")
+    -- War is declared as DECLARE_FORMAL_WAR, DECLARE_SURPRISE_WAR, DECLARE_HOLY_WAR and the like
+    local war = t:find("^DECLARE_.*WAR") or t:find("DEFEAT")
+    if CC_SESSIONS[sid] == nil then   -- who opened it: a first meeting or a war (kept whole), you (a greeting), or the AI
+      CC_SESSIONS[sid] = (t:find("FIRST_MEET") or war) and "keep" or ((fromPlayer == me or t:find("GREETING")) and "you" or "ai")
     end
     local kind = CC_SESSIONS[sid]
-    if kind == "keep" or t:find("DECLARE_WAR") or t:find("DEFEAT") then CC_ALLOW_SCREEN = true return end
+    if kind == "keep" or war then CC_ALLOW_SCREEN = true return end
     if kind == "ai" and (not CC_QUIET_ON or sub:find("HUMAN")) then CC_ALLOW_SCREEN = true return end
     if kind == "you" and not CC_BLOCK_SCREEN then return end
     DiplomacyManager.CloseSession(sid)
@@ -900,9 +999,16 @@ end
 -- the "blocking popup" event the screen force-closes itself on (DiplomacyActionView.OnBlockingPopupShown ->
 -- OnForceClose, its own clean exit), and at once the matching "closed" event so InGame's bulk-hide is undone.
 -- First meetings, war declarations and defeats set CC_ALLOW_SCREEN and are left alone until the scene closes.
+--
+-- Only a screen that is open gets this. A leader can finish loading after its screen has closed already (a
+-- session closed while the leader was still loading, as the hook above does with the AI's own pop-ups). Showing
+-- that screen again left it on top for good: its Esc and close button call its Close(), which does nothing for a
+-- screen that's closed (UninitializeView returns early). The screen says itself whether it is open: it raises
+-- DiplomacyActionView_HideIngameUI when it opens (InitializeView) and DiploScene_SceneClosed when it closes
+-- (Close); nothing else in Civ raises either. CC_DAV_OPEN is nil until it has said either: left alone then.
 CC_ON_LEADER_LOADED = function()
   pcall(function()
-    if not CC_BLOCK_SCREEN or CC_ALLOW_SCREEN then return end
+    if not CC_BLOCK_SCREEN or CC_ALLOW_SCREEN or CC_DAV_OPEN ~= true then return end
     -- This hook runs just before the screen's own OnLeaderLoaded un-hides it, and a hidden screen ignores the
     -- force-close; so show it first (its OnLeaderLoaded then sees it closed and returns early).
     local dav = ContextPtr:LookUpControl("/InGame/DiplomacyActionView")
@@ -911,17 +1017,62 @@ CC_ON_LEADER_LOADED = function()
     LuaEvents.NaturalWonderPopup_Closed()
     CC_QUIETED[#CC_QUIETED+1] = Game.GetCurrentGameTurn() .. "|-1|YOU_OPENED"
   end)
+  if CC_UNSTICK then pcall(CC_UNSTICK) end
 end
-CC_ON_SCENE_CLOSED = function() CC_ALLOW_SCREEN = false end
+-- A leader screen that has closed but is still showing (however it got there) can't be closed by you: hide it
+-- the way its Close() would have, sound included. Its in-game UI and input were given back when it closed. Run
+-- after the force-close above, and every few seconds by the turn watcher (QUIET_CHECK_LUA).
+CC_UNSTICK = function()
+  if CC_DAV_OPEN ~= false then return end
+  local dav = ContextPtr:LookUpControl("/InGame/DiplomacyActionView")
+  if not dav or dav:IsHidden() then return end
+  dav:SetHide(true)
+  pcall(function() Events.HideLeaderScreen() end)
+  pcall(function() UI.PlaySound("Stop_Leader_Music") end)
+  pcall(function() UI.SetSoundStateValue("Game_Views", "Normal_View") end)
+  CC_QUIETED[#CC_QUIETED+1] = Game.GetCurrentGameTurn() .. "|-1|UNSTUCK"
+end
+CC_ON_SCREEN_OPENED = function() CC_DAV_OPEN = true end
+CC_ON_SCENE_CLOSED = function() CC_ALLOW_SCREEN = false CC_DAV_OPEN = false end
 if not CC_SCREEN_HOOKED and Events and Events.LeaderScreenFinishedLoading then
   CC_SCREEN_HOOKED = true
   Events.LeaderScreenFinishedLoading.Add(function(...) if CC_ON_LEADER_LOADED then CC_ON_LEADER_LOADED(...) end end)
   LuaEvents.DiploScene_SceneClosed.Add(function(...) if CC_ON_SCENE_CLOSED then CC_ON_SCENE_CLOSED(...) end end)
 end
+if not CC_OPEN_HOOKED and LuaEvents and LuaEvents.DiplomacyActionView_HideIngameUI then
+  CC_OPEN_HOOKED = true
+  LuaEvents.DiplomacyActionView_HideIngameUI.Add(function(...) if CC_ON_SCREEN_OPENED then CC_ON_SCREEN_OPENED(...) end end)
+end
+-- Civ's trade screen for an offer of its own AI's whose conversation the hook above closed. The leader screen still
+-- applies the offer once its leader has loaded, after the conversation is gone ("getting this a little late"), and
+-- puts up the trade screen with nothing behind it: its Accept could still take the deal, past the leaders. With no
+-- conversation open with that AI, the offer is turned down and the screen put away at once (it comes up and goes in
+-- the same frame), as the trade screen does itself when time runs out (DiplomacyDealView: REJECTED). A demand is
+-- only put away (closing its conversation answered it, as before).
+CC_ON_SHOW_DEAL = function(other, demand)
+  pcall(function()
+    if not CC_QUIET_ON or other == nil then return end
+    local me = Game.GetLocalPlayer()
+    if not (Players[other] and Players[other]:IsMajor() and not Players[other]:IsHuman()) then return end
+    if DiplomacyManager.FindOpenSessionID(me, other) ~= nil then return end   -- a conversation is on: yours
+    if not demand then pcall(function() DealManager.SendWorkingDeal(DealProposalAction.REJECTED, me, other) end) end
+    LuaEvents.DiploPopup_HideDeal(other)
+  end)
+end
+if not CC_DEAL_HOOKED and LuaEvents and LuaEvents.DiploPopup_ShowMakeDeal then
+  CC_DEAL_HOOKED = true
+  LuaEvents.DiploPopup_ShowMakeDeal.Add(function(other) if CC_ON_SHOW_DEAL then CC_ON_SHOW_DEAL(other, false) end end)
+  LuaEvents.DiploPopup_ShowMakeDemand.Add(function(other) if CC_ON_SHOW_DEAL then CC_ON_SHOW_DEAL(other, true) end end)
+end
 print("QUIET|" .. tostring(CC_QUIET_ON))
 for _, line in ipairs(CC_QUIETED) do print("QD|" .. line) end
 CC_QUIETED = {}
 """
+# Whether the hook above is in place, all of it (InGame). A save loading starts Civ's Lua over and takes it away.
+# Asked every few seconds, so it also hides a leader screen left showing after it closed (CC_UNSTICK).
+QUIET_CHECK_LUA = ('if CC_UNSTICK then pcall(CC_UNSTICK) end\n'
+                   'print("HOOKED|" .. tostring(CC_STATEMENT_HOOKED == true and CC_OPEN_HOOKED == true'
+                   ' and CC_DEAL_HOOKED == true and CC_QUIET_VERSION == 2 and CC_QUIET_ON ~= nil))')
 QUIET_LABELS = {"YOU_OPENED": "YOU_OPENED", "MAKE_DEAL": "a trade offer", "MAKE_DEMAND": "a demand", "DECLARE_FRIEND": "a friendship request",
                 "MAKE_ALLIANCE": "an alliance request", "OPEN_BORDERS": "an open borders request",
                 "DELEGATION": "a delegation", "RESIDENT_EMBASSY": "an embassy request", "KUDO": "praise",
@@ -1134,7 +1285,10 @@ local vis = try(function() return PlayersVisibility[P] end, nil)
 local mine, others = {}, {}
 for _, id in ipairs(PlayerManager.GetAliveIDs()) do
   for _, c in Players[id]:GetCities():Members() do
-    if id == P then mine[#mine+1] = {c:GetX(), c:GetY(), c:GetName()} else others[#others+1] = {c:GetX(), c:GetY()} end
+    if id == P then mine[#mine+1] = {c:GetX(), c:GetY(), c:GetName()}
+    elseif vis == nil or try(function() return vis:IsRevealed(Map.GetPlot(c:GetX(), c:GetY()):GetIndex()) end, false) then
+      others[#others+1] = {c:GetX(), c:GetY()}   -- only cities P has seen: no help from the fog of war
+    end
   end
 end
 local found = {}
@@ -1146,38 +1300,58 @@ for i = 0, Map.GetPlotCount() - 1 do
   if near >= 4 and near <= 9 and (vis == nil or try(function() return vis:IsRevealed(i) end, false)) and cities:IsValidFoundLocation(x, y) then
     local foreign = 99
     for _, c in ipairs(others) do local d = Map.GetPlotDistance(x, y, c[1], c[2]); if d < foreign then foreign = d end end
-    local lux, strat, bonus = {}, {}, 0
+    local lux, strat, bonus, theirs, owners = {}, {}, 0, 0, {}
     for dx = -3, 3 do for dy = -3, 3 do
       local q = Map.GetPlot(x + dx, y + dy)
       if q and Map.GetPlotDistance(x, y, q:GetX(), q:GetY()) <= 2 then
-        local r = q:GetResourceType()
-        local row = (r >= 0) and GameInfo.Resources[r] or nil
-        local seen = row ~= nil
-        if seen and row.PrereqTech then seen = me:GetTechs():HasTech(GameInfo.Technologies[row.PrereqTech].Index) end
-        if seen and row.PrereqCivic then seen = me:GetCulture():HasCivic(GameInfo.Civics[row.PrereqCivic].Index) end
-        if seen then
-          if row.ResourceClassType == "RESOURCECLASS_LUXURY" then lux[#lux+1] = row.ResourceType
-          elseif row.ResourceClassType == "RESOURCECLASS_STRATEGIC" then strat[#strat+1] = row.ResourceType
-          else bonus = bonus + 1 end
+        local owner = try(function() return q:GetOwner() end, -1)
+        local shown = vis == nil or try(function() return vis:IsRevealed(q:GetIndex()) end, false)
+        if owner ~= nil and owner >= 0 and owner ~= P and shown then
+          -- inside another civ's (or city-state's) borders: the new city won't get that tile, nor what's on it
+          theirs = theirs + 1
+          owners[owner] = true
+        else
+          local r = q:GetResourceType()
+          local row = (r >= 0) and GameInfo.Resources[r] or nil
+          local seen = row ~= nil
+          if seen and row.PrereqTech then seen = me:GetTechs():HasTech(GameInfo.Technologies[row.PrereqTech].Index) end
+          if seen and row.PrereqCivic then seen = me:GetCulture():HasCivic(GameInfo.Civics[row.PrereqCivic].Index) end
+          if seen then
+            if row.ResourceClassType == "RESOURCECLASS_LUXURY" then lux[#lux+1] = row.ResourceType
+            elseif row.ResourceClassType == "RESOURCECLASS_STRATEGIC" then strat[#strat+1] = row.ResourceType
+            else bonus = bonus + 1 end
+          end
         end
       end
     end end
+    local whose = {}
+    for o in pairs(owners) do whose[#whose+1] = tostring(o) end
     local water = try(function() return plot:IsFreshWater() end, false)
     local coast = try(function() return plot:IsCoastalLand() end, false)
     local hills = try(function() return plot:IsHills() end, false)
     local score = 3 * #lux + 2 * #strat + bonus + (water and 3 or 0) + (coast and 1 or 0) + (hills and 1 or 0)
-                  - math.abs(near - 5) - (foreign <= 5 and 4 or 0)
+                  - math.abs(near - 5) - (foreign <= 5 and 4 or 0) - theirs
     local ok, ct = pcall(function() return plot:GetContinentType() end)
     local crow = ok and ct and ct >= 0 and GameInfo.Continents[ct] or nil
     found[#found+1] = {score, i, x, y, near, nearName, foreign, table.concat(lux, ","), table.concat(strat, ","), bonus, water, coast, hills,
-                       nx, ny, crow and esc(txt(crow.Description)) or ""}
+                       nx, ny, crow and esc(txt(crow.Description)) or "", theirs, table.concat(whose, ",")}
   end
 end
 table.sort(found, function(a, b) return a[1] > b[1] end)
-for k = 1, math.min(#found, 4) do
-  local f = found[k]
+-- The best site of each area, up to 8: sites closer than 4 tiles to a better one are the same place (one city
+-- there rules out the other), and the list should cover all the land P has seen, not one corner of it.
+local picked = {}
+for _, f in ipairs(found) do
+  local apart = true
+  for _, g in ipairs(picked) do
+    if Map.GetPlotDistance(f[3], f[4], g[3], g[4]) < 4 then apart = false break end
+  end
+  if apart then picked[#picked+1] = f end
+  if #picked >= 8 then break end
+end
+for _, f in ipairs(picked) do
   print(table.concat({"SITE", f[2], f[3], f[4], f[1], f[5], esc(Locale.Lookup(f[6])), f[7], f[8], f[9], f[10], tostring(f[11]), tostring(f[12]), tostring(f[13]),
-    f[14], f[15], f[16]}, "|"))
+    f[14], f[15], f[16], f[17], f[18]}, "|"))
 end
 print("COUNT|" .. #found .. "|vis " .. tostring(vis ~= nil))
 """
@@ -1204,7 +1378,52 @@ print("RES|ok|founded " .. Locale.Lookup(city:GetName()))
 """
 SETTLE_RANGE = 8
 
-# An embassy (probe 5): Civ's rules are the Diplomatic Service civic and 50 gold.
+# The leader's site, the way Civ's AI settles (probe 19): the mod's "Council Settle" is Civ's own settle plan aimed
+# at that site, so Civ's AI recruits a settler (or has one built), escorts it, walks it there and founds the city.
+# Started like the "attack" order's operation: an ordinary target, no script supplies it (that froze the game).
+# Prints the city of P on or next to the site once there is one (the sites are 4+ tiles from P's cities, so it's
+# new), the site gone, or with START the operation started ("sent|id"), or "refused|..." when Civ won't take the
+# site that way: then the shortcut above.
+SETTLE_OP_LUA = r"""
+local cities = Players[P]:GetCities()
+local plot = Map.GetPlotByIndex(TILE)
+local x, y = plot:GetX(), plot:GetY()
+for _, c in cities:Members() do
+  if Map.GetPlotDistance(c:GetX(), c:GetY(), x, y) <= 1 then print("RES|ok|founded " .. Locale.Lookup(c:GetName())) return end
+end
+if not cities:IsValidFoundLocation(x, y) then print("RES|no|that site can't be settled any more") return end
+if not START then   -- under way: say where the settler is, built in a city first if there was none
+  local settler = GameInfo.Units["UNIT_SETTLER"]
+  for _, c in cities:Members() do
+    local q = c:GetBuildQueue()
+    local ok, h = pcall(function() return q:GetCurrentProductionTypeHash() end)
+    if ok and settler ~= nil and h == settler.Hash then
+      local okt, t = pcall(function() return q:GetTurnsLeft(settler.Hash) end)
+      local left = (okt and type(t) == "number" and t >= 0) and (", " .. t .. " turns to go") or ""
+      print("RES|wait|a settler is being built in " .. Locale.Lookup(c:GetName()) .. left) return
+    end
+  end
+  for _, u in Players[P]:GetUnits():Members() do
+    if settler ~= nil and u:GetType() == settler.Index then print("RES|wait|a settler is on its way") return end
+  end
+  print("RES|wait|a settler is to be built; none of your cities has started it yet") return
+end
+local rally, best = TILE, 999
+for _, c in cities:Members() do
+  local d = Map.GetPlotDistance(c:GetX(), c:GetY(), x, y)
+  if d < best then rally, best = Map.GetPlot(c:GetX(), c:GetY()):GetIndex(), d end
+end
+local ok, id = pcall(function()
+  return Players[P]:GetAi_Military():StartScriptedOperationWithTargetAndRally("Council Settle", -1, TILE, rally)
+end)
+print("RES|" .. ((ok and id ~= nil and id >= 0) and ("sent|" .. id) or ("refused|" .. tostring(id))))
+"""
+SETTLE_PATIENCE = 20   # turns a settle plan gets before it's started again (its settler may have been lost)
+SETTLE_PLAN = 2   # settler_sent records of the withdrawn script-supplied plan (no "plan") don't count: sent again
+
+
+# An embassy (probe 5): Civ's rules are the Diplomatic Service civic and 50 gold. With CHECK set, only whether
+# it could be opened now (your offer to a leader, paid when they accept).
 EMBASSY_LUA = r"""
 local d = Players[P]:GetDiplomacy()
 if not d:HasMet(B) then print("RES|no|you haven't met them") return end
@@ -1214,6 +1433,7 @@ local civic = GameInfo.Civics["CIVIC_DIPLOMATIC_SERVICE"]
 if civic and not Players[P]:GetCulture():HasCivic(civic.Index) then print("RES|no|embassies need the Diplomatic Service civic") return end
 local t = Players[P]:GetTreasury()
 if t:GetGoldBalance() < 50 then print("RES|no|an embassy costs 50 gold") return end
+if CHECK then print("RES|ok|an embassy can be opened") return end
 t:ChangeGoldBalance(-50)
 d:SetHasEmbassyAt(B, true)
 print("RES|ok|embassy opened (50 gold)")
@@ -1310,6 +1530,42 @@ for _, idx in ipairs(plots) do
 end
 """
 
+# The same for all of a leader's cities and districts at once (JOBS = {{city id, "DISTRICT_X"}, ...}): the best
+# KEEP tiles of each, as TILE|city|district|... A read per pair was most of a turn's time (351 reads, 46 s).
+TILES_ALL_LUA = LUA_COMMON + r"""
+for _, job in ipairs(JOBS) do
+  local city = Players[P]:GetCities():FindID(job[1])
+  local row = GameInfo.Districts[job[2]]
+  if city ~= nil and row ~= nil then
+    local params = {}
+    params[CityOperationTypes.PARAM_DISTRICT_TYPE] = row.Hash
+    local res = CityManager.GetOperationTargets(city, CityOperationTypes.BUILD, params)
+    local plots = res and res[CityOperationResults.PLOTS] or {}
+    local found = {}
+    for _, idx in ipairs(plots) do
+      local plot = Map.GetPlotByIndex(idx)
+      local mountains, districts, water = 0, 0, 0
+      for dir = 0, DirectionTypes.NUM_DIRECTION_TYPES - 1 do
+        local adj = Map.GetAdjacentPlot(plot:GetX(), plot:GetY(), dir)
+        if adj then
+          if adj:IsMountain() then mountains = mountains + 1 end
+          if adj:IsWater() then water = water + 1 end
+          if adj:GetDistrictType() >= 0 then districts = districts + 1 end
+        end
+      end
+      local terrain = GameInfo.Terrains[plot:GetTerrainType()]
+      local f = plot:GetFeatureType()
+      local feature = f >= 0 and GameInfo.Features[f] or nil
+      found[#found + 1] = {score = mountains + districts + (plot:IsRiver() and 1 or 0), pos = #found + 1,
+        line = table.concat({"TILE", job[1], job[2], idx, plot:GetX(), plot:GetY(), esc(terrain and txt(terrain.Name) or "?"),
+          esc(feature and txt(feature.Name) or ""), tostring(plot:IsRiver()), mountains, districts, water}, "|")}
+    end
+    table.sort(found, function(a, b) return a.score > b.score or (a.score == b.score and a.pos < b.pos) end)
+    for i = 1, math.min(KEEP, #found) do print(found[i].line) end
+  end
+end
+"""
+
 SET_RESEARCH_LUA = r"""
 local techs, row = Players[P]:GetTechs(), GameInfo.Technologies[NAME]
 if row == nil or techs:HasTech(row.Index) or not techs:CanResearch(row.Index) then print("RES|no|can't research that now") return end
@@ -1339,7 +1595,8 @@ if row.PrereqCivic ~= nil and not (GameInfo.Civics[row.PrereqCivic] and cul:HasC
   print("RES|no|that government isn't unlocked yet") return
 end
 cul:SetCurrentGovernment(row.Index)
-print("RES|ok|switched to " .. NAME)
+local okn, shown = pcall(function() return Locale.Lookup(row.Name) end)   -- its name in the game's language
+print("RES|ok|switched to " .. NAME .. "|" .. ((okn and shown) and (string.gsub(shown, "[|\n]", "/")) or ""))
 """
 
 BAN_UNIT_LUA = r"""
@@ -1359,18 +1616,45 @@ inf:GiveFreeTokenToPlayer(M)
 print("RES|ok|envoy sent")
 """
 
-# A delegation costs 25 gold in Civ 6.
+# A delegation costs 25 gold in Civ 6, and ends with the Diplomatic Service civic (an embassy then). With CHECK
+# set, only whether it could be sent now (your offer to a leader, paid when they accept).
 DELEGATION_LUA = r"""
 local d = Players[P]:GetDiplomacy()
 if not d:HasMet(B) then print("RES|no|you haven't met them") return end
 if d:IsAtWarWith(B) then print("RES|no|not while at war") return end
 if d:HasDelegationAt(B) then print("RES|no|you already have a delegation there") return end
+local civic = GameInfo.Civics["CIVIC_DIPLOMATIC_SERVICE"]
+if civic and Players[P]:GetCulture():HasCivic(civic.Index) then
+  print("RES|no|with the Diplomatic Service civic you open an embassy instead of sending a delegation") return
+end
 local t = Players[P]:GetTreasury()
 if t:GetGoldBalance() < 25 then print("RES|no|a delegation costs 25 gold") return end
+if CHECK then print("RES|ok|a delegation can be sent") return end
 t:ChangeGoldBalance(-25)
 d:SetHasDelegationAt(B, true)
 print("RES|ok|delegation sent (25 gold)")
 """
+
+# Where P has a delegation or an embassy, and whether it has Diplomatic Service (embassies from then on).
+ACCESS_LUA = r"""
+local d = Players[P]:GetDiplomacy()
+local civic = GameInfo.Civics["CIVIC_DIPLOMATIC_SERVICE"]
+local ok, ds = pcall(function() return civic ~= nil and Players[P]:GetCulture():HasCivic(civic.Index) end)
+print("ACC|" .. tostring(ok and ds == true))
+for _, b in ipairs(PlayerManager.GetAliveMajorIDs()) do
+  if b ~= P then
+    local okD, del = pcall(function() return d:HasDelegationAt(b) end)
+    local okE, emb = pcall(function() return d:HasEmbassyAt(b) end)
+    local theirs = Players[b]:GetDiplomacy()
+    local okTD, tdel = pcall(function() return theirs:HasDelegationAt(P) end)
+    local okTE, temb = pcall(function() return theirs:HasEmbassyAt(P) end)
+    print("ACCAT|" .. b .. "|" .. tostring(okD and del == true) .. "|" .. tostring(okE and emb == true) .. "|"
+      .. tostring(okTD and tdel == true) .. "|" .. tostring(okTE and temb == true))
+  end
+end
+"""
+ACCESS_LUAS = {"send_delegation": DELEGATION_LUA, "open_embassy": EMBASSY_LUA}
+ACCESS_SECONDS = 10.0   # how long a read of your delegations and embassies is kept
 
 SET_EXPAND_LUA = r"""
 Players[P]:GetUnits():SetBuildDisabled(GameInfo.Units["UNIT_SETTLER"].Index, not EXPAND)
@@ -1420,6 +1704,340 @@ local ok, fresh = pcall(function()
 end)
 print("FRESH|" .. tostring(ok and fresh == true))
 """
+
+# GameCore (read-only): what ME really sees of the civs it has met, under the fog of war. Their cities on tiles
+# ME has revealed, and their units on tiles ME sees now (NEAR = within NEAR tiles of one of ME's cities). For the
+# player's own advisor, who must know only what the player could. Visibility by plot index, as Civ's scripts do.
+SEEN_LUA = LUA_COMMON + r"""
+local vis = PlayersVisibility[ME]
+if vis == nil then print("SEEN|none") return end
+local function has(fn, i) local ok, r = pcall(fn, vis, i) return ok and r == true end
+local mine = {}
+for _, c in Players[ME]:GetCities():Members() do mine[#mine + 1] = {c:GetX(), c:GetY()} end
+for _, p in ipairs(PlayerManager.GetAliveMajorIDs()) do
+  local okm, met = pcall(function() return Players[ME]:GetDiplomacy():HasMet(p) end)
+  if p ~= ME and okm and met then
+    for _, c in Players[p]:GetCities():Members() do
+      local plot = Map.GetPlot(c:GetX(), c:GetY())
+      if plot and has(vis.IsRevealed, plot:GetIndex()) then
+        print("SEENCITY|" .. p .. "|" .. esc(Locale.Lookup(c:GetName())))
+      end
+    end
+    for _, u in Players[p]:GetUnits():Members() do
+      local x, y = u:GetX(), u:GetY()
+      local plot = (x >= 0 and y >= 0) and Map.GetPlot(x, y) or nil
+      if plot and has(vis.IsVisible, plot:GetIndex()) then
+        local near = 0
+        for _, m in ipairs(mine) do
+          if Map.GetPlotDistance(x, y, m[1], m[2]) <= NEAR then near = 1 break end
+        end
+        local row = GameInfo.Units[u:GetType()]
+        print("SEENUNIT|" .. p .. "|" .. esc(row and txt(row.Name) or "unit") .. "|" .. near)
+      end
+    end
+  end
+end
+print("SEEN|ok")
+"""
+
+# InGame (read-only): ME's policy cards as Civ's GovernmentScreen.lua reads them: each slot (its type and the card
+# in it), then every card ME could put in (unlocked and not obsolete; those two calls take the policy's HASH).
+POLICIES_LUA = LUA_COMMON + r"""
+local c = Players[ME]:GetCulture()
+for i = 0, c:GetNumPolicySlots() - 1 do
+  local slot = GameInfo.GovernmentSlots[c:GetSlotType(i)]
+  local pid = c:GetSlotPolicy(i)
+  local card = (pid ~= nil and pid >= 0) and GameInfo.Policies[pid] or nil
+  print("PSLOT|" .. (slot and slot.GovernmentSlotType or "?") .. "|" .. (card and esc(txt(card.Name)) or ""))
+end
+for row in GameInfo.Policies() do
+  local okU, unlocked = pcall(function() return c:IsPolicyUnlocked(row.Hash) end)
+  local okO, obsolete = pcall(function() return c:IsPolicyObsolete(row.Hash) end)
+  if okU and unlocked and not (okO and obsolete) then
+    print("PCARD|" .. row.GovernmentSlotType .. "|" .. esc(txt(row.Name)) .. "|" .. esc(txt(row.Description)))
+  end
+end
+-- Whether the cards can change now, as the screen's Confirm/Unlock buttons decide: not twice a turn; free when the
+-- unlock cost is 0 (a civic just completed, or slots are empty); else that much gold (or faith in some modes)
+local function ask(f) local ok, v = pcall(f) if ok then return tostring(v) end return "?" end
+print("PSTATE|" .. ask(function() return c:PolicyChangeMade() end) .. "|"
+  .. ask(function() return c:GetCostToUnlockPolicies() end) .. "|"
+  .. ask(function() return c:GetNumPolicySlotsOpen() end) .. "|"
+  .. ask(function() return c:CivicCompletedThisTurn() end) .. "|"
+  .. ask(function() return GlobalParameters.GOVERNMENT_UNLOCK_WITH_FAITH ~= 0 end))
+print("POL|ok")
+"""
+# InGame (read-only): what each of ME's cities is building and in how many turns, as Civ's CitySupport.lua reads it
+# (the production hash looked up in Buildings, Districts, Units, Projects), and ME's civilian units (settlers...).
+PRODUCTION_LUA = LUA_COMMON + r"""
+local function ask(f) local ok, v = pcall(f) if ok then return v end return nil end
+for _, c in Players[ME]:GetCities():Members() do
+  local q = c:GetBuildQueue()
+  local h = ask(function() return q:GetCurrentProductionTypeHash() end) or 0
+  local name, left = "", ""
+  if h ~= 0 then
+    local def, key = GameInfo.Buildings[h], "BuildingType"
+    if def == nil then def, key = GameInfo.Districts[h], "DistrictType" end
+    if def == nil then def, key = GameInfo.Units[h], "UnitType" end
+    if def == nil then def, key = GameInfo.Projects[h], "ProjectType" end
+    if def ~= nil then
+      name = esc(txt(def.Name))
+      left = tostring(ask(function() return q:GetTurnsLeft(def[key]) end) or "")
+    end
+  end
+  print("PROD|" .. esc(Locale.Lookup(c:GetName())) .. "|" .. name .. "|" .. left)
+end
+for _, u in Players[ME]:GetUnits():Members() do
+  local row = GameInfo.Units[u:GetType()]
+  if row and row.FormationClass == "FORMATION_CLASS_CIVILIAN" then print("CIVUNIT|" .. esc(txt(row.Name))) end
+end
+print("PRODOK|ok")
+"""
+
+# GameCore (read-only): where ME's own units stand; the armed units of others that ME sees now within NEAR tiles of
+# ME's cities; the barbarian camps on tiles ME has revealed within CAMPS tiles. Each is placed from ME's nearest city:
+# how far, and the directions of a shortest walk there, as Civ's map draws them (northeast is up and to the right).
+# For the player's advisor, so it knows who already guards a city, and sees no more of the others than the player.
+MILITARY_LUA = LUA_COMMON + r"""
+local P, vis = Players[ME], PlayersVisibility[ME]
+if P == nil or vis == nil then print("MILOK|none") return end
+local function has(fn, i) local ok, r = pcall(fn, vis, i) return ok and r == true end
+local function ask(f, default) local ok, v = pcall(f) if ok and type(v) == "number" then return v end return default end
+local DIRS = {}
+for _, k in ipairs({"NORTHEAST", "EAST", "SOUTHEAST", "SOUTHWEST", "WEST", "NORTHWEST"}) do
+  local d = DirectionTypes["DIRECTION_" .. k]
+  if d ~= nil then DIRS[#DIRS + 1] = {d, string.lower(k)} end
+end
+local cities = {}
+for _, c in P:GetCities():Members() do cities[#cities + 1] = {c:GetX(), c:GetY(), esc(Locale.Lookup(c:GetName()))} end
+local function place(x, y)
+  local best, far = nil, 9999
+  for _, c in ipairs(cities) do
+    local d = Map.GetPlotDistance(c[1], c[2], x, y)
+    if d < far then best, far = c, d end
+  end
+  if best == nil then return "", -1, "" end
+  local steps, cx, cy = {}, best[1], best[2]
+  for _ = 1, math.min(far, 12) do
+    local pick, left = nil, 9999
+    for _, dir in ipairs(DIRS) do
+      local p = Map.GetAdjacentPlot(cx, cy, dir[1])
+      if p ~= nil then
+        local d = Map.GetPlotDistance(p:GetX(), p:GetY(), x, y)
+        if d < left then pick, left = {p:GetX(), p:GetY(), dir[2]}, d end
+      end
+    end
+    if pick == nil then break end
+    steps[pick[3]] = (steps[pick[3]] or 0) + 1
+    cx, cy = pick[1], pick[2]
+  end
+  local way = {}
+  for name, n in pairs(steps) do way[#way + 1] = name .. ":" .. n end
+  return best[3], far, table.concat(way, ",")
+end
+local function strength(u, row)
+  return math.max(ask(function() return u:GetCombat() end, row.Combat or 0),
+                  ask(function() return u:GetRangedCombat() end, row.RangedCombat or 0),
+                  ask(function() return u:GetBombardCombat() end, row.Bombard or 0))
+end
+local function health(u)
+  local most = ask(function() return u:GetMaxDamage() end, 100)
+  return most - ask(function() return u:GetDamage() end, 0), most
+end
+local armed = {}
+for _, u in P:GetUnits():Members() do
+  local x, y, row = u:GetX(), u:GetY(), GameInfo.Units[u:GetType()]
+  if row ~= nil and x >= 0 and y >= 0 then
+    local s = strength(u, row)
+    local hp, most = health(u)
+    local city, far, way = place(x, y)
+    if s > 0 then armed[#armed + 1] = {x, y, esc(txt(row.Name))} end
+    print("MYUNIT|" .. esc(txt(row.Name)) .. "|" .. s .. "|" .. hp .. "|" .. most .. "|" .. city .. "|" .. far .. "|" .. way)
+  end
+end
+for _, id in ipairs(PlayerManager.GetAliveIDs()) do
+  local other = Players[id]
+  if id ~= ME and other ~= nil then
+    local okb, barb = pcall(function() return other:IsBarbarian() end)
+    local okj, major = pcall(function() return other:IsMajor() end)
+    local okm, met = pcall(function() return P:GetDiplomacy():HasMet(id) end)
+    local okw, war = pcall(function() return P:GetDiplomacy():IsAtWarWith(id) end)
+    local who = (okb and barb) and "barbarian" or ((okj and major) and "major" or "minor")
+    for _, u in other:GetUnits():Members() do
+      local x, y, row = u:GetX(), u:GetY(), GameInfo.Units[u:GetType()]
+      local plot = (row ~= nil and x >= 0 and y >= 0) and Map.GetPlot(x, y) or nil
+      if plot ~= nil and has(vis.IsVisible, plot:GetIndex()) then
+        local s = strength(u, row)
+        local city, far, way = place(x, y)
+        if s > 0 and far >= 0 and far <= NEAR then
+          local hp, most = health(u)
+          local mine, gap = "", -1
+          for _, m in ipairs(armed) do
+            local d = Map.GetPlotDistance(m[1], m[2], x, y)
+            if gap < 0 or d < gap then mine, gap = m[3], d end
+          end
+          print("THEIRUNIT|" .. id .. "|" .. who .. "|" .. tostring(okm and met == true) .. "|"
+            .. tostring(okw and war == true) .. "|" .. esc(txt(row.Name)) .. "|" .. s .. "|" .. hp .. "|" .. most .. "|"
+            .. city .. "|" .. far .. "|" .. way .. "|" .. mine .. "|" .. gap)
+        end
+      end
+    end
+  end
+end
+local camp = GameInfo.Improvements["IMPROVEMENT_BARBARIAN_CAMP"]
+if camp ~= nil and #cities > 0 then
+  for i = 0, Map.GetPlotCount() - 1 do
+    local pl = Map.GetPlotByIndex(i)
+    if pl ~= nil and pl:GetImprovementType() == camp.Index and has(vis.IsRevealed, i) then
+      local city, far, way = place(pl:GetX(), pl:GetY())
+      if far >= 0 and far <= CAMPS then print("CAMPSEEN|" .. city .. "|" .. far .. "|" .. way) end
+    end
+  end
+end
+print("MILOK|ok")
+"""
+HEX_ANGLES = {"east": 0, "northeast": 60, "northwest": 120, "west": 180, "southwest": 240, "southeast": 300}
+COMPASS = ("east", "northeast", "north", "northwest", "west", "southwest", "south", "southeast")
+
+
+def compass(way: str) -> str:
+    """A shortest walk on Civ's hex map ("northeast:2,east:1": steps by direction) as one compass point."""
+    x = y = 0.0
+    for name, _, n in (part.partition(":") for part in str(way).split(",") if part):
+        if name in HEX_ANGLES and n.isdigit():
+            x += int(n) * math.cos(math.radians(HEX_ANGLES[name]))
+            y += int(n) * math.sin(math.radians(HEX_ANGLES[name]))
+    if abs(x) < 1e-9 and abs(y) < 1e-9:
+        return ""
+    return COMPASS[int((math.degrees(math.atan2(y, x)) % 360 + 22.5) // 45) % 8]
+
+
+def placed(city: str, far: str, way: str) -> str:
+    """Where a unit or camp is, in words: "in Kyoto", "2 tiles north of Kyoto"."""
+    if not city or not str(far).isdigit():
+        return "away from any of your cities (you have none yet)"
+    d = int(far)
+    if d == 0:
+        return f"in {city}"
+    side = compass(way)
+    return f"{d} tile{'s' if d > 1 else ''} {side + ' of' if side else 'from'} {city}"
+
+
+# InGame (read-only): ME's governments as Civ's GovernmentScreen.lua shows them: the current one; whether it can be
+# changed now (IsAbleToChangeGovernment: only on a turn a civic completes, once); every unlocked government with its
+# policy slots (Government_SlotCounts) and its bonuses, in the game's language.
+GOVERNMENT_LUA = LUA_COMMON + r"""
+local c = Players[ME]:GetCulture()
+local function ask(f) local ok, v = pcall(f) if ok then return v end return nil end
+local now = ask(function() return c:GetCurrentGovernment() end)
+local cur = (now ~= nil and now >= 0) and GameInfo.Governments[now] or nil
+print("GCUR|" .. (cur and cur.GovernmentType or "") .. "|" .. (cur and esc(txt(cur.Name)) or ""))
+local can = ask(function() return c:CanChangeGovernmentAtAll() end) == true
+  and not ask(function() return c:GovernmentChangeMade() end)
+  and (cur == nil or ask(function() return c:CivicCompletedThisTurn() end) == true)
+print("GCAN|" .. tostring(can == true))
+local slots = {}
+for e in GameInfo.Government_SlotCounts() do
+  slots[e.GovernmentType] = slots[e.GovernmentType] or {}
+  table.insert(slots[e.GovernmentType], e.GovernmentSlotType .. ":" .. tostring(e.NumSlots))
+end
+for row in GameInfo.Governments() do
+  if ask(function() return c:IsGovernmentUnlocked(row.Hash) end) then
+    print("GOV|" .. row.GovernmentType .. "|" .. esc(txt(row.Name)) .. "|" .. table.concat(slots[row.GovernmentType] or {}, ",")
+      .. "|" .. esc(txt(row.InherentBonusDesc)) .. "|" .. esc(txt(row.AccumulatedBonusShortDesc)))
+  end
+end
+print("GVOK|ok")
+"""
+
+# InGame (read-only): what each of ME's cities can start building now, as Civ's ProductionPanel.lua lists it:
+# districts it hasn't got (CanProduce finds a tile for them), buildings, wonders, units and projects it can produce
+# (not purchase-only), each with the turns it would take. What the city builds now is left out (PRODUCTION_LUA).
+CAN_BUILD_LUA = LUA_COMMON + r"""
+local function ask(f) local ok, v = pcall(f) if ok then return v end return nil end
+local standard = ask(function() return MilitaryFormationTypes.STANDARD_MILITARY_FORMATION end)
+for _, c in Players[ME]:GetCities():Members() do
+  local q, districts = c:GetBuildQueue(), c:GetDistricts()
+  local city = esc(Locale.Lookup(c:GetName()))
+  local now = ask(function() return q:GetCurrentProductionTypeHash() end) or 0
+  local function put(kind, row, left)
+    print("CB|" .. city .. "|" .. kind .. "|" .. esc(txt(row.Name)) .. "|" .. tostring(left or ""))
+  end
+  for row in GameInfo.Districts() do
+    if row.Hash ~= now and not row.InternalOnly and not ask(function() return districts:HasDistrict(row.Index) end)
+        and ask(function() return q:CanProduce(row.Hash, true) end) then
+      put("district", row, ask(function() return q:GetTurnsLeft(row.DistrictType) end))
+    end
+  end
+  for row in GameInfo.Buildings() do
+    if row.Hash ~= now and not row.MustPurchase and ask(function() return q:CanProduce(row.Hash, true) end) then
+      put(row.IsWonder and "wonder" or "building", row, ask(function() return q:GetTurnsLeft(row.Hash) end))
+    end
+  end
+  for row in GameInfo.Units() do
+    local p = { UnitType = row.Hash, MilitaryFormationType = standard }
+    if row.Hash ~= now and not row.MustPurchase and ask(function() return q:CanProduce(p, true) end) then
+      put("unit", row, ask(function() return q:GetTurnsLeft(row.Hash) end))
+    end
+  end
+  for row in GameInfo.Projects() do
+    if row.Hash ~= now and ask(function() return q:CanProduce(row.Hash, true) end) then
+      put("project", row, ask(function() return q:GetTurnsLeft(row.Hash) end))
+    end
+  end
+end
+print("CBOK|ok")
+"""
+
+# InGame (read-only): ME's pantheon as Civ's ReligionScreen.lua and PantheonChooser.lua see it: the pantheon (if
+# any), whether one can be founded now, faith and its cost, and the pantheon beliefs no one has taken yet.
+PANTHEON_LUA = LUA_COMMON + r"""
+local r, g = Players[ME]:GetReligion(), Game.GetReligion()
+local function ask(f) local ok, v = pcall(f) if ok then return v end return nil end
+local pid = ask(function() return r:GetPantheon() end)
+local pan = (pid ~= nil and pid >= 0) and GameInfo.Beliefs[pid] or nil
+local faith = ask(function() return math.floor(r:GetFaithBalance()) end)
+print("RPAN|" .. (pan and esc(txt(pan.Name)) or "") .. "|" .. tostring(ask(function() return r:CanCreatePantheon() end))
+  .. "|" .. tostring(faith or "?") .. "|" .. tostring(ask(function() return g:GetMinimumFaithNextPantheon() end) or "?"))
+if pan == nil then
+  for row in GameInfo.Beliefs() do
+    if row.BeliefClassType == "BELIEF_CLASS_PANTHEON"
+        and not ask(function() return g:IsInSomePantheon(row.Index) end)
+        and not ask(function() return g:IsInSomeReligion(row.Index) end) then
+      print("RBEL|" .. esc(txt(row.Name)) .. "|" .. esc(txt(row.Description)))
+    end
+  end
+end
+print("REL|ok")
+"""
+SLOT_NAMES = {"SLOT_MILITARY": "military", "SLOT_ECONOMIC": "economic", "SLOT_DIPLOMATIC": "diplomatic",
+              "SLOT_WILDCARD": "wildcard", "SLOT_GREAT_PERSON": "great person"}
+
+# InGame (read-only): the language the game's text is in, e.g. "ru_RU" (as Civ's own Options.lua reads it)
+# The game's text language, and every resource's name in it (deals name them as the game does)
+LANG_LUA = r"""
+local ok, l = pcall(function() return Locale.GetCurrentLanguage() end)
+print("LANG|" .. tostring(ok and l and l.Type or ""))
+for r in GameInfo.Resources() do
+  local okn, name = pcall(function() return Locale.Lookup(r.Name) end)
+  if okn and name and name ~= "" then print("RN|" .. r.ResourceType .. "|" .. (string.gsub(name, "[|\n]", "/"))) end
+end
+"""
+
+
+_SNIPPETS: list[tuple[str, str]] | None = None
+
+
+def snippet_name(lua: str) -> str:
+    """Which of this module's Lua snippets (SITES_LUA...) a call runs, for timing; else its first line."""
+    global _SNIPPETS
+    if _SNIPPETS is None:
+        _SNIPPETS = sorted(((k, v) for k, v in globals().items() if k.endswith("_LUA") and isinstance(v, str)
+                            and len(v) > 40), key=lambda kv: -len(kv[1]))
+    for name, text in _SNIPPETS:
+        if lua.endswith(text):
+            return name
+    return next((line.strip() for line in lua.splitlines() if line.strip()), "")[:40]
 
 
 def _fields(lines: list[str], tag: str) -> list[list[str]]:
@@ -1685,8 +2303,35 @@ def parse_combat(lines: list[str]) -> list[dict]:
     return out
 
 
-def describe_awareness(before: Awareness, now: Awareness, civs: dict[int, Civ]) -> list[tuple[str, frozenset]]:
-    """Events from two turns of awareness: settling close, cities changing hands, wonders, religions, troops."""
+def add_treaties(a: "Awareness", lines: list[str]) -> None:
+    """TREATY_LUA: how long friendships last, and each friendship's or alliance's start and time left."""
+    num = lambda v: int(v) if str(v).lstrip("-").isdigit() else None  # noqa: E731
+    for f in _fields(lines, "FRLIMIT"):
+        a.friend_turns = num(f[0]) or 30
+    for f in _fields(lines, "TREATY"):
+        if len(f) >= 5:
+            a.treaties[frozenset({int(f[0]), int(f[1])})] = (f[2], num(f[3]) if num(f[3]) is not None else -1,
+                                                             num(f[4]) if num(f[4]) is not None else -1)
+
+
+def founding(o: int, cid: int, c: dict, now: Awareness, civs: dict[int, Civ]) -> tuple[str, frozenset]:
+    """The news of a new city: how close it is to someone else's, if it is."""
+    label = lambda i: civs[i].label if i in civs else f"civ {i}"  # noqa: E731
+    close = [(d, ob, now.cities[(ob, idb)]["name"]) for oa, ida, ob, idb, d in now.near
+             if (oa, ida) == (o, cid) and (ob, idb) in now.cities] + \
+            [(d, oa, now.cities[(oa, ida)]["name"]) for oa, ida, ob, idb, d in now.near
+             if (ob, idb) == (o, cid) and (oa, ida) in now.cities]
+    if close:
+        d, other, their_city = min(close)
+        return (f"{label(o)} founded {c['name']} just {d} tiles from {label(other)}'s city {their_city}.",
+                frozenset({o, other}))
+    return f"{label(o)} founded the city of {c['name']}.", frozenset({o})
+
+
+def describe_awareness(before: Awareness, now: Awareness, civs: dict[int, Civ],
+                       foundings: bool = True) -> list[tuple[str, frozenset]]:
+    """Events from two turns of awareness: settling close, cities changing hands, wonders, religions, troops.
+    foundings=False: new cities are told elsewhere (Civ6Game._new_cities, which knows them across restarts)."""
     out: list[tuple[str, frozenset]] = []
     label = lambda i: civs[i].label if i in civs else f"civ {i}"  # noqa: E731
     names_before = {c["name"]: o for (o, _), c in before.cities.items()}
@@ -1694,18 +2339,10 @@ def describe_awareness(before: Awareness, now: Awareness, civs: dict[int, Civ]) 
     for (o, cid), c in now.cities.items():
         name = c["name"]
         if name not in names_before:
-            close = [(d, ob, now.cities[(ob, idb)]["name"]) for oa, ida, ob, idb, d in now.near
-                     if (oa, ida) == (o, cid) and (ob, idb) in now.cities] + \
-                    [(d, oa, now.cities[(oa, ida)]["name"]) for oa, ida, ob, idb, d in now.near
-                     if (ob, idb) == (o, cid) and (oa, ida) in now.cities]
-            if close:
-                d, other, their_city = min(close)
-                out.append((f"{label(o)} founded {name} just {d} tiles from {label(other)}'s city {their_city}.",
-                            frozenset({o, other})))
-            elif name in before.other_cities:
+            if name in before.other_cities:
                 out.append((f"{name} left {before.other_cities[name]} and joined {label(o)}.", frozenset({o})))
-            else:
-                out.append((f"{label(o)} founded the city of {name}.", frozenset({o})))
+            elif foundings:
+                out.append(founding(o, cid, c, now, civs))
         elif names_before[name] != o:
             out.append((f"{name} changed hands: {label(names_before[name])} lost it to {label(o)}.",
                         frozenset({o, names_before[name]})))
@@ -1848,6 +2485,16 @@ class Civ6Game:
     _congress: tuple[int, dict] | None = None   # (turn, parsed CONGRESS_LUA)
     _nids: itertools.count = field(default_factory=lambda: itertools.count(1))
     _lock: threading.RLock = field(default_factory=threading.RLock)
+    _access_read: dict = field(default_factory=dict)   # civ (or ("deals", civ)) -> (when, access() or deals_of())
+    # The last turn the turn watcher saw begin, set once Civ Council has its work for it queued: the game window
+    # holds Next Turn until Civ Council has seen your turn and is done thinking about it (mod: ActionPanel_CivCouncil)
+    seen_turn: int | None = None
+    _type_names: dict | None = None   # TYPE_NAMES_LUA, read once
+    # Every city seen, kept across restarts (state): "owner:city id" -> {name, x, y, turn, by}, by being who chose
+    # the site ("order": its leader; "civ_ai": Civ's own AI; "you"; "before": there when this began). A city
+    # founded while Civ Council was away is new all the same.
+    known_cities: dict = field(default_factory=dict)
+    known_other: set = field(default_factory=set)   # the free cities' and city-states' names (they join civs)
 
     # ---- reads ---------------------------------------------------------------------
     def world(self, fresh: bool = False) -> World:
@@ -1862,6 +2509,17 @@ class Civ6Game:
     @property
     def turn(self) -> int:
         return self.world().turn
+
+    def type_names(self) -> dict[str, str]:
+        """TECH_/CIVIC_/UNIT_/GOVERNMENT_/DISTRICT_ types as the game names them, in its language (read once)."""
+        if self._type_names is None:
+            self._type_names = {f[0]: f[1] for f in _fields(self.link.run(TYPE_NAMES_LUA), "TN") if len(f) >= 2}
+        return self._type_names
+
+    def turn_now(self) -> tuple[int, bool]:
+        """The game's turn this moment and whether it's your move (no cache): (turn, your turn is active)."""
+        now = _fields(self.link.run(TURN_LUA), "NOW")
+        return int(now[0][0]), now[0][1] == "true"
 
     @property
     def local_player(self) -> int:
@@ -1961,6 +2619,194 @@ class Civ6Game:
             **({"world_congress": wc} if (wc := self._safe_congress()) else {}),
         }
 
+    def seen_by(self, viewer: int, near: int = BORDER_TILES) -> dict:
+        """What the viewer really sees of the civs it has met (fog of war): {"cities": {civ: {names of their
+        cities on revealed tiles}}, "units": {civ: [(unit name, near one of the viewer's cities)]}}.
+
+        For the player's own advisor, so it knows only what the player could. Read fresh each time.
+        """
+        lines = self.link.run(f"local ME, NEAR = {int(viewer)}, {int(near)}\n" + SEEN_LUA)
+        if not _fields(lines, "SEEN") or _fields(lines, "SEEN")[0][0] != "ok":
+            raise GameNotReady("couldn't read what you can see")
+        cities: dict[int, set[str]] = {}
+        units: dict[int, list[tuple[str, bool]]] = {}
+        for owner, name in (f[:2] for f in _fields(lines, "SEENCITY") if len(f) >= 2):
+            cities.setdefault(int(owner), set()).add(name)
+        for owner, name, near_flag in (f[:3] for f in _fields(lines, "SEENUNIT") if len(f) >= 3):
+            units.setdefault(int(owner), []).append((name, near_flag == "1"))
+        return {"cities": cities, "units": units}
+
+    def policies(self, viewer: int) -> dict:
+        """The viewer's policy cards as Civ's government screen shows them: each slot and the card in it, and every
+        card the viewer could slot now, by slot type, with what it does. For the player's advisor."""
+        lines = self.link.run(f"local ME = {int(viewer)}\n" + POLICIES_LUA, ui=True)
+        if not any(f and f[0] == "ok" for f in _fields(lines, "POL")):
+            raise GameNotReady("couldn't read the policy cards")
+        slots = [{"slot": SLOT_NAMES.get(t, t), "card": name or None} for t, name in
+                 (f[:2] for f in _fields(lines, "PSLOT") if len(f) >= 2)]
+        cards: dict[str, list[str]] = {}
+        for t, name, what in (f[:3] for f in _fields(lines, "PCARD") if len(f) >= 3):
+            cards.setdefault(SLOT_NAMES.get(t, t), []).append(f"{name}: {what}")
+        out = {"your_slots": slots, "cards_you_can_slot": cards}
+        state = (_fields(lines, "PSTATE") or [[]])[0] + ["?"] * 5
+        made, cost, empty, civic, faith = state[:5]
+        if made == "true":
+            out["changing_cards_now"] = "no: you already changed them this turn"
+        elif cost == "0":
+            out["changing_cards_now"] = "yes, free this turn" + (" (a civic just completed)" if civic == "true" else "")
+        elif cost.isdigit():
+            out["changing_cards_now"] = f"yes, for {cost} {'faith' if faith == 'true' else 'gold'}"
+        if empty.isdigit() and int(empty) > 0:
+            out["empty_slots"] = int(empty)
+        out["how"] = ("Cards are put in the Government screen (Change Policies). It needs no new government; a "
+                      "wildcard slot takes a card of any type.")
+        return out
+
+    def production(self, viewer: int) -> dict:
+        """What each of the viewer's cities is building now (and in how many turns), and their civilian units
+        (settlers, builders, traders...). For the player's advisor."""
+        lines = self.link.run(f"local ME = {int(viewer)}\n" + PRODUCTION_LUA, ui=True)
+        if not any(f and f[0] == "ok" for f in _fields(lines, "PRODOK")):
+            raise GameNotReady("couldn't read what your cities are building")
+        cities = {}
+        for city, what, left in (f[:3] for f in _fields(lines, "PROD") if len(f) >= 3):
+            cities[city] = (f"{what} ({left} turns left)" if left.isdigit() else what) if what else "nothing"
+        civilians: dict[str, int] = {}
+        for (name,) in (f[:1] for f in _fields(lines, "CIVUNIT") if f):
+            civilians[name] = civilians.get(name, 0) + 1
+        return {"cities_are_building": cities,
+                "your_civilian_units": ", ".join(f"{n} {k}" for k, n in civilians.items()) or "none"}
+
+    def military_view(self, viewer: int, near: int = 5, camps: int = 6) -> dict:
+        """Where the viewer's units stand (from their nearest city), the armed units of others they see now within
+        `near` tiles of their cities (whose, and how far the viewer's nearest armed unit is), and the barbarian
+        camps they've found within `camps` tiles. Only what the player could see. For the player's advisor."""
+        lines = self.link.run(f"local ME, NEAR, CAMPS = {int(viewer)}, {int(near)}, {int(camps)}\n" + MILITARY_LUA)
+        if not any(f and f[0] == "ok" for f in _fields(lines, "MILOK")):
+            raise GameNotReady("couldn't read where your units are")
+
+        def hurt(hp: str, most: str) -> str:
+            return f"{hp}/{most} health" if hp.isdigit() and most.isdigit() and int(hp) < int(most) else ""
+
+        mine: Counter = Counter()
+        for name, s, hp, most, city, far, way in (f[:7] for f in _fields(lines, "MYUNIT") if len(f) >= 7):
+            notes = [f"strength {s}" if s.isdigit() and int(s) > 0 else "", hurt(hp, most)]
+            notes = [n for n in notes if n]
+            mine[f"{name}{' (' + ', '.join(notes) + ')' if notes else ''}: {placed(city, far, way)}"] += 1
+        w = self.world()
+        theirs = []
+        for f in _fields(lines, "THEIRUNIT"):
+            if len(f) < 13:
+                continue
+            pid, who, met, war, name, s, hp, most, city, far, way, near_name, gap = f[:13]
+            if who == "barbarian":
+                owner = "a barbarian"
+            elif met != "true":
+                owner = "an unmet civ's" if who == "major" else "an unmet city-state's"
+            elif who == "major":
+                owner = f"{w.civs[int(pid)].leader}'s" if int(pid) in w.civs else "a leader's"
+            else:
+                owner = f"the city-state {w.city_states[int(pid)].name}'s" if int(pid) in w.city_states else "a city-state's"
+            notes = [f"strength {s}", hurt(hp, most), "at war with you" if war == "true" and who != "barbarian" else ""]
+            text = f"{owner} {name} ({', '.join(n for n in notes if n)}): {placed(city, far, way)}"
+            text += (f"; your nearest armed unit, {near_name}, is {gap} tile{'s' if gap != '1' else ''} from it"
+                     if gap.isdigit() else "; you have no armed units")
+            theirs.append(text)
+        found = [f"a barbarian camp {placed(city, far, way)}"
+                 for city, far, way in sorted((f[:3] for f in _fields(lines, "CAMPSEEN") if len(f) >= 3),
+                                              key=lambda t: int(t[1]) if t[1].isdigit() else 99)]
+        out: dict = {"your_units_and_where_they_stand":
+                     [f"{t} ({n} of them)" if n > 1 else t for t, n in mine.most_common(40)] or "none"}
+        if theirs:
+            out["armed_units_you_see_near_your_cities"] = theirs[:20]
+        if found:
+            out["barbarian_camps_you_have_found"] = found[:8]
+        return out
+
+    def government_options(self, viewer: int) -> dict:
+        """The viewer's governments as Civ's government screen shows them: the current one, whether it can be
+        changed now (only on a turn a civic completes), and every unlocked government with its policy slots and
+        bonuses, in the game's language. For the player's advisor."""
+        lines = self.link.run(f"local ME = {int(viewer)}\n" + GOVERNMENT_LUA, ui=True)
+        if not any(f and f[0] == "ok" for f in _fields(lines, "GVOK")):
+            raise GameNotReady("couldn't read your governments")
+        cur = (_fields(lines, "GCUR") or [["", ""]])[0] + ["", ""]
+        can = (_fields(lines, "GCAN") or [["false"]])[0][0] == "true"
+        govs = []
+        for f in _fields(lines, "GOV"):
+            if len(f) < 5:
+                continue
+            slots = {}
+            for part in (x for x in f[2].split(",") if ":" in x):
+                kind, _, n = part.partition(":")
+                if n.isdigit() and int(n) > 0:
+                    slots[SLOT_NAMES.get(kind, kind)] = int(n)
+            govs.append({"type": f[0], "name": f[1], "policy_slots": slots, "bonus": f[3],
+                         **({"grows_with_time": f[4]} if f[4] else {})})
+        return {"current": cur[1] or cur[0] or None, "current_type": cur[0] or None,
+                "can_change_now": ("yes, this turn (a civic just completed); free" if can
+                                   else "no: only on a turn a civic completes, once"),
+                "governments": govs,
+                "how": "In the Government screen (Change Government). The new one's policy slots start empty: "
+                       "fill them the same turn."}
+
+    def city_options(self, viewer: int) -> dict:
+        """What each of the viewer's cities can start building now, as Civ's production panel lists it:
+        {city: {"districts": [...], "buildings": [...], "wonders": [...], "units": [...], "projects": [...]}},
+        each item "Name (N turns)". For the player's advisor, so it never guesses what a city can build."""
+        lines = self.link.run(f"local ME = {int(viewer)}\n" + CAN_BUILD_LUA, ui=True)
+        if not any(f and f[0] == "ok" for f in _fields(lines, "CBOK")):
+            raise GameNotReady("couldn't read what your cities can build")
+        out: dict = {}
+        for city, kind, name, left in (f[:4] for f in _fields(lines, "CB") if len(f) >= 4):
+            item = f"{name} ({left} turns)" if left.isdigit() and int(left) > 0 else name
+            out.setdefault(city, {}).setdefault(kind + "s", []).append(item)
+        return out
+
+    def research_options(self, viewer: int) -> dict:
+        """Only what the viewer researches and studies now and could pick next (a light read: the advisor's
+        fallback when the full steering read fails mid-turn)."""
+        lines = self.link.run(f"local P = {int(viewer)}\n" + OPTIONS_LUA)
+        now, civic_now = _fields(lines, "RESEARCHING"), _fields(lines, "CIVIC_NOW")
+        if not _fields(lines, "TECH") and not now:
+            raise GameNotReady("couldn't read your research")
+        return {"researching": now[0][0] if now and now[0][0] else None,
+                "can_research": {t: n for t, n in _fields(lines, "TECH")},
+                "studying": civic_now[0][0] if civic_now and civic_now[0][0] else None,
+                "can_study": {c: n for c, n in _fields(lines, "CIVIC")}}
+
+    def pantheon_options(self, viewer: int) -> dict:
+        """The viewer's pantheon as Civ's religion screen shows it: theirs, or whether one can be founded now (faith
+        and cost) and the pantheon beliefs still free to pick, with what they do. For the player's advisor."""
+        lines = self.link.run(f"local ME = {int(viewer)}\n" + PANTHEON_LUA, ui=True)
+        if not any(f and f[0] == "ok" for f in _fields(lines, "REL")):
+            raise GameNotReady("couldn't read the pantheon")
+        name, can, faith, cost = ((_fields(lines, "RPAN") or [[]])[0] + ["", "?", "?", "?"])[:4]
+        if name:
+            return {"your_pantheon": name}
+        out: dict = {"your_pantheon": None, "can_found_one_now": can == "true"}
+        if faith.isdigit():
+            out["your_faith"] = int(faith)
+        if cost.isdigit():
+            out["faith_it_takes"] = int(cost)
+        out["beliefs_still_free"] = [f"{n}: {d}" for n, d in (f[:2] for f in _fields(lines, "RBEL") if len(f) >= 2)]
+        out["how"] = ("Founded in the Religion screen once you have the faith it takes: pick one belief. Each belief "
+                      "goes to one civ only, so a good one can be taken by a rival first.")
+        return out
+
+    def language(self) -> str:
+        """The game's text language as a short code ("ru", "en", ...). Read once; "en" if unknown."""
+        if getattr(self, "_language", None) is None:
+            try:
+                lines = self.link.run(LANG_LUA, ui=True)
+                code = _fields(lines, "LANG")
+                self._language = (code[0][0][:2].lower() if code and code[0][0] else "") or "en"
+            except (LuaFailed, GameNotReady, IndexError):
+                return "en"   # try again next time
+            RESOURCE_NAMES.update({key: name for key, name in (f[:2] for f in _fields(lines, "RN") if len(f) >= 2)
+                                   if key.startswith("RESOURCE_") and name})
+        return self._language
+
     # ---- actions -------------------------------------------------------------------
     def apply(self, actor: int, action: dict) -> ActionResult:
         kind = action.get("type")
@@ -2003,6 +2849,21 @@ class Civ6Game:
             what = "peace, on these terms" if terms.get("peace") else "a deal"
             return ActionResult(True, f"{me.leader} offered {them.leader} {what}: "
                                       f"{deal_summary(terms, me.leader, them.leader)} (proposal #{p.id}).", p.id)
+
+        if kind in ACCESS_COSTS:   # Civ's delegation or embassy: offered now, paid if they accept
+            if cur == WAR:
+                return ActionResult(False, "not while at war")
+            for p in self._proposals.values():
+                if p.sender == actor and p.target == target and p.kind == kind:
+                    return ActionResult(False, f"you already offered {them.leader} that (proposal #{p.id}); "
+                                               "wait for their answer")
+            can = self._steer(f"local P, B, CHECK = {int(actor)}, {int(target)}, true\n" + ACCESS_LUAS[kind])
+            if not can.ok:
+                return can
+            p = Proposal(next(self._ids), kind, actor, target, self.turn, str(action.get("note", ""))[:200])
+            self._proposals[p.id] = p
+            return ActionResult(True, f"{me.leader} offered {them.leader} {PROPOSAL_LABELS[kind]} (proposal #{p.id}, "
+                                      f"{ACCESS_COSTS[kind]} gold if accepted).", p.id)
 
         if kind in PROPOSAL_ACTIONS:
             if kind == "make_peace" and cur != WAR:
@@ -2074,6 +2935,12 @@ class Civ6Game:
         if not accept:
             what = "peace on terms" if p.terms.get("peace") else PROPOSAL_LABELS[p.kind]
             return self._log(f"{b.label} rejected {a.label}'s offer of {what}.", a.id, b.id)
+        if p.kind in ACCESS_COSTS:
+            res = self._steer(f"local P, B = {a.id}, {b.id}\n" + ACCESS_LUAS[p.kind])
+            self._access_read.pop(a.id, None)
+            if not res.ok:
+                return ActionResult(False, f"{b.leader} agreed, but {res.message}.")
+            return self._log(f"{a.label} {ACCESS_DONE[p.kind]} {b.label}.", a.id, b.id)
         if p.kind == "propose_deal" and p.terms.get("peace"):
             return self._peace_deal(p, a, b)
         if p.kind == "propose_deal":
@@ -2189,6 +3056,54 @@ class Civ6Game:
             out.add((int(a), int(b), int(frm), kind, what, amount, end))
         return out
 
+    def deals_of(self, civ_id: int) -> dict[int, list[dict]]:
+        """The deals in force between this civ and each other one (luxuries, gold per turn, open borders...), as
+        Civ's DealManager keeps them: {other: [{"from_me", "kind", "name", "amount", "ends_in"}]}. Kept
+        ACCESS_SECONDS, like access(): the in-game window asks every couple of seconds."""
+        key = ("deals", int(civ_id))
+        got = self._access_read.get(key)
+        if got is not None and time.time() - got[0] < ACCESS_SECONDS:
+            return got[1]
+        out: dict[int, list[dict]] = {}
+        for a, b, frm, kind, what, amount, end in sorted(self._read_deals()):
+            if int(civ_id) not in (a, b):
+                continue
+            other = b if a == int(civ_id) else a
+            n = int(amount) if str(amount).lstrip("-").isdigit() else 0
+            item = {"from_me": int(frm) == int(civ_id), "amount": n,
+                    "kind": {"GOLD": "gold_per_turn", "RESOURCES": "resource"}.get(kind, "other")}
+            if kind == "RESOURCES":
+                item["name"] = resource_name(what) if what else "?"
+            elif kind == "AGREEMENTS" and what == "OPEN_BORDERS":
+                item["kind"] = "open_borders"
+            elif kind not in ("GOLD", "RESOURCES"):
+                item["name"] = _deal_item_text(kind, what, amount)
+            if str(end).lstrip("-").isdigit() and int(end) > 0:
+                item["ends_in"] = max(0, int(end) - self.turn)
+            out.setdefault(other, []).append(item)
+        self._access_read[key] = (time.time(), out)
+        return out
+
+    def access(self, civ_id: int) -> dict:
+        """Where this civ has a delegation or an embassy, and whether it has Diplomatic Service (embassies from
+        then on, no more delegations). Kept ACCESS_SECONDS: the in-game window asks every couple of seconds."""
+        key = int(civ_id)
+        got = self._access_read.get(key)
+        if got is not None and time.time() - got[0] < ACCESS_SECONDS:
+            return got[1]
+        lines = self.link.run(f"local P = {key}\n" + ACCESS_LUA)
+        acc = _fields(lines, "ACC")
+        if not acc:
+            raise GameNotReady("couldn't read your delegations and embassies")
+        at = [f for f in _fields(lines, "ACCAT") if len(f) >= 3 and f[0].lstrip("-").isdigit()]
+        out = {"diplomatic_service": acc[0][0] == "true",
+               "delegations_at": [int(f[0]) for f in at if f[1] == "true"],
+               "embassies_at": [int(f[0]) for f in at if f[2] == "true"],
+               "delegations_from": [int(f[0]) for f in at if len(f) > 3 and f[3] == "true"],   # theirs with you
+               "embassies_from": [int(f[0]) for f in at if len(f) > 4 and f[4] == "true"]}
+        self._access_read[key] = (time.time(), out)
+        return out
+
     def trade_options(self, civ_id: int) -> dict:
         """What this civ could put in a deal with each civ it has met and isn't at war with."""
         out: dict = {}
@@ -2302,15 +3217,13 @@ class Civ6Game:
         now = _fields(lines, "RESEARCHING")
         civic_now = _fields(lines, "CIVIC_NOW")
         settlers = _fields(lines, "SETTLERS")
+        listed = [(int(cid), cname, [d for d in free.split(",") if d][:6]) for cid, cname, free in _fields(lines, "CITY")]
+        best = self._tiles_all(civ_id, [(cid, d) for cid, _, ds in listed for d in ds], tiles_per_district)
         cities = []
-        for cid, cname, free in _fields(lines, "CITY"):
-            districts = {}
-            for dtype in [d for d in free.split(",") if d][:6]:
-                tiles = self._tiles(civ_id, int(cid), dtype)[:tiles_per_district]
-                if tiles:
-                    districts[dtype] = tiles
+        for cid, cname, dtypes in listed:
+            districts = {d: best[(cid, d)] for d in dtypes if best.get((cid, d))}
             if districts:
-                cities.append({"city": int(cid), "name": cname, "district_sites": districts})
+                cities.append({"city": cid, "name": cname, "district_sites": districts})
         return {
             "researching": now[0][0] if now and now[0][0] else None,
             "can_research": {t: n for t, n in _fields(lines, "TECH")},
@@ -2359,6 +3272,13 @@ class Civ6Game:
             extras = [w for w, on in (("fresh water", water), ("coast", coast), ("hills", hills)) if on == "true"]
             site = {"tile": int(tile), "where": f"{near} tiles from {near_city}",
                     "resources_nearby": good, "features": extras}
+            if _foreign.isdigit() and int(_foreign) <= 8:   # a city of another civ the viewer has seen
+                site["tiles_to_nearest_foreign_city"] = int(_foreign)
+            if len(f) >= 18 and f[16].isdigit() and int(f[16]) > 0:   # tiles in its first two rings already theirs
+                site["tiles_around_owned_by_others"] = int(f[16])
+                civs = self.world().civs
+                site["next_to_borders_of"] = sorted({civs[int(o)].leader if int(o) in civs else "a city-state"
+                                                     for o in f[17].split(",") if o.lstrip("-").isdigit()})
             if len(f) >= 16 and f[13].lstrip("-").isdigit() and int(f[13]) >= 0:
                 site["where"] = self._where(int(f[13]), int(f[14]), int(x), int(y), near_city)
             if len(f) >= 16 and f[15]:
@@ -2370,6 +3290,22 @@ class Civ6Game:
                         site["other_civs_on_this_continent"] = others
             out.append(site)
         return out
+
+    def nearest_city(self, tile: int, owner: int) -> tuple[int, str] | None:
+        """(tiles, name) of `owner`'s city closest to map tile `tile` (None: no cities, or the game won't say).
+        For pacts that keep two leaders' cities apart."""
+        a = self.awareness()
+        if a is None or not a.grid[0]:
+            return None
+        width = a.grid[0]
+        x, y = int(tile) % width, int(tile) // width
+        best = None
+        for (o, _), c in a.cities.items():
+            if o == int(owner):
+                d = hex_step(x, y, c["x"], c["y"], width if a.grid[2] else 0)[0]
+                if best is None or d < best[0]:
+                    best = (d, c["name"])
+        return best
 
     def _where(self, x0: int, y0: int, x1: int, y1: int, place: str) -> str:
         """'6 tiles southwest of Uruk': how a player would say where something is."""
@@ -2798,10 +3734,11 @@ class Civ6Game:
                 self._aware = parse_awareness(self.link.run(AWARE_LUA), turn)
             except (LuaFailed, GameNotReady):
                 return self._aware
-            try:
-                add_ages(self._aware, self.link.run(AGES_LUA, ui=True))
-            except (LuaFailed, GameNotReady):
-                pass   # ages and loyalty are extras; the rest of the read still counts
+            for what, lua, add in (("ages", AGES_LUA, add_ages), ("treaties", TREATY_LUA, add_treaties)):
+                try:   # extras, each on its own: one failing leaves the rest of the read standing
+                    add(self._aware, self.link.run(lua, ui=True))
+                except (LuaFailed, GameNotReady) as e:
+                    self._note_once(f"[aware] the {what} read failed: {e}")
             try:
                 self._aware.combat = parse_combat(self.link.run(COMBAT_LUA))
             except (LuaFailed, GameNotReady):
@@ -2834,6 +3771,30 @@ class Civ6Game:
                 "note": (f"you can switch again in {wait} turns" if wait > 0 else
                          "switching can cost a few turns of anarchy (no government, no policies); "
                          f"at most once every {GOVERNMENT_COOLDOWN} turns")}
+
+    def _tiles_all(self, civ_id: int, jobs: list[tuple[int, str]], keep: int) -> dict[tuple[int, str], list[dict]]:
+        """_tiles for every (city, district) of a leader in one read of the game: the best `keep` of each."""
+        jobs = [(int(c), d) for c, d in jobs if NAME_RE.match(d)]
+        if not jobs:
+            return {}
+        lua = (f"local P, KEEP = {int(civ_id)}, {int(keep)}\nlocal JOBS = {{"
+               + ", ".join(f'{{{c}, "{d}"}}' for c, d in jobs) + "}\n" + TILES_ALL_LUA)
+        a = self.awareness()
+        out: dict[tuple[int, str], list[dict]] = {}
+        for f in _fields(self.link.run(lua, ui=True), "TILE"):
+            if len(f) < 11:
+                continue
+            cid, dtype, idx, x, y, terrain, feature, river, mountains, districts, water = f[:11]
+            center = a.cities.get((int(civ_id), int(cid))) if a is not None else None
+            where = (self._where(center["x"], center["y"], int(x), int(y), "the city center") if center
+                     else "near the city")
+            out.setdefault((int(cid), dtype), []).append(
+                {"tile": int(idx), "where": where, "terrain": terrain + (f", {feature}" if feature else ""),
+                 "river": river == "true", "next_to": {"mountains": int(mountains), "districts": int(districts),
+                                                      "water": int(water)}})
+        for tiles in out.values():   # best first, as _tiles sorts them
+            tiles.sort(key=lambda t: (t["next_to"]["mountains"] + t["next_to"]["districts"] + t["river"]), reverse=True)
+        return out
 
     def _tiles(self, civ_id: int, city_id: int, dtype: str) -> list[dict]:
         if not NAME_RE.match(dtype):
@@ -2960,10 +3921,19 @@ class Civ6Game:
         if current == name:
             standing["government"] = name
             return ActionResult(True, f"already {name}")
-        res = self._steer(f'local P, NAME = {civ_id}, "{name}"\n' + SET_GOVERNMENT_LUA)
+        lines = []
+        try:
+            lines = self.link.run(f'local P, NAME = {civ_id}, "{name}"\n' + SET_GOVERNMENT_LUA)
+        except (LuaFailed, GameNotReady) as e:
+            return ActionResult(False, f"the game refused ({e})")
+        got = _fields(lines, "RES")
+        if not got:
+            return ActionResult(False, "no answer from the game")
+        res = ActionResult(got[0][0] == "ok", got[0][1] if len(got[0]) > 1 else "")
         if res.ok:
             standing["government"], standing["government_turn"] = name, self.turn
-            self._log(f"{self.civ(civ_id).label} changed government to {_title(name, 'GOVERNMENT_')}.", civ_id)
+            shown = got[0][2] if len(got[0]) > 2 and got[0][2] else _title(name, "GOVERNMENT_")   # the game's own name
+            self._log(f"{self.civ(civ_id).label} changed government to {shown}.", civ_id)
         return res
 
     def _order_settle(self, civ_id: int, tile) -> ActionResult:
@@ -2978,6 +3948,29 @@ class Civ6Game:
         return self._try_settle(civ_id, tile)
 
     def _try_settle(self, civ_id: int, tile: int) -> ActionResult:
+        """Each turn while a site is ordered: the city there yet? If not, Civ's AI is sent to settle it (once, and
+        again after SETTLE_PATIENCE turns without a city: the settler may have been lost)."""
+        orders = self.orders.setdefault(civ_id, {})
+        sent = orders.get("settler_sent")
+        going = (isinstance(sent, dict) and sent.get("plan") == SETTLE_PLAN and sent.get("tile") == tile
+                 and self.turn - int(sent.get("turn", -999)) < SETTLE_PATIENCE)
+        lua = f"local P, TILE, START = {civ_id}, {int(tile)}, {'false' if going else 'true'}\n" + SETTLE_OP_LUA
+        try:
+            res = _fields(self.link.run(lua), "RES")
+        except (LuaFailed, GameNotReady) as e:
+            return ActionResult(False, f"the game refused ({e})")
+        status, msg = (res[0][0], res[0][1] if len(res[0]) > 1 else "") if res else ("no", "no answer from the game")
+        if status == "sent":
+            orders["settler_sent"] = {"tile": tile, "turn": self.turn, "plan": SETTLE_PLAN}
+            return ActionResult(True, "site saved; Civ's AI is sending a settler there "
+                                      "(one is built first if you have none)")
+        if status == "refused":   # Civ wouldn't take the site that way: a settler close by founds it at once
+            return self._settle_nearby(civ_id, tile)
+        if status == "wait":
+            return ActionResult(True, f"site saved; {msg or 'a settler is on its way'} (sent on turn {sent['turn']})")
+        return self._settled(civ_id, status, msg)
+
+    def _settle_nearby(self, civ_id: int, tile: int) -> ActionResult:
         lua = (f"local P, X, Y, RANGE = {civ_id}, Map.GetPlotByIndex({int(tile)}):GetX(), "
                f"Map.GetPlotByIndex({int(tile)}):GetY(), {SETTLE_RANGE}\n" + SETTLE_LUA)
         try:
@@ -2985,14 +3978,20 @@ class Civ6Game:
         except (LuaFailed, GameNotReady) as e:
             return ActionResult(False, f"the game refused ({e})")
         status, msg = (res[0][0], res[0][1] if len(res[0]) > 1 else "") if res else ("no", "no answer from the game")
+        return self._settled(civ_id, status, msg)
+
+    def _settled(self, civ_id: int, status: str, msg: str) -> ActionResult:
+        orders = self.orders.get(civ_id, {})
         if status == "ok":
-            self.orders.get(civ_id, {}).pop("settle", None)
+            orders.pop("settle", None)
+            orders.pop("settler_sent", None)
             self.settled_by_order.add(msg.removeprefix("founded ").strip())
             self._read_at = 0.0
             self._log(f"{self.civ(civ_id).label} {msg}.", civ_id)
             return ActionResult(True, msg)
         if status == "no":
-            self.orders.get(civ_id, {}).pop("settle", None)
+            orders.pop("settle", None)
+            orders.pop("settler_sent", None)
             return ActionResult(False, msg)
         return ActionResult(True, f"site saved; {msg}")   # waiting for a settler
 
@@ -3093,9 +4092,13 @@ class Civ6Game:
             before = self._last_reported
             now = self.world(fresh=True)
             self._last_reported = now
-        if before is None:
-            self.awareness(fresh=True)   # baseline for next turn's comparison
-            return []
+        if before is None:   # baseline for next turn's comparison; the cities known tell what's new already
+            aware = self.awareness(fresh=True)
+            start = len(self.events)
+            if aware is not None:
+                for text, who in self._new_cities(aware, now):
+                    self.events.append((f"T{now.turn}: {text}", who))
+            return [text for text, who in self.events[start:]]
         start = len(self.events)
         for text, who in describe_changes(before, now):
             self.events.append((f"T{now.turn}: {text}", who))
@@ -3104,40 +4107,83 @@ class Civ6Game:
         self._send_renewals()
         old_aware = self._aware
         aware = self.awareness(fresh=True)
-        if old_aware is not None and aware is not None:
-            for text, who in describe_awareness(old_aware, aware, now.civs):
+        if aware is not None:
+            for text, who in self._new_cities(aware, now):
                 self.events.append((f"T{now.turn}: {text}", who))
-            self._notice_settled(old_aware, aware, now)
+        if old_aware is not None and aware is not None:
+            for text, who in describe_awareness(old_aware, aware, now.civs, foundings=False):
+                self.events.append((f"T{now.turn}: {text}", who))
         self._expire()
         return [text for text, who in self.events[start:]]
 
-    def _notice_settled(self, before: Awareness, now: Awareness, world: World) -> None:
-        """A new city an AI leader didn't choose the site for was Civ's own AI walking a settler: tell them,
-        with where it is and who lives close, so they can own it, explain it or apologize."""
-        old_names = {c["name"] for c in before.cities.values()} | set(before.other_cities)
-        for (o, cid), c in now.cities.items():
-            civ = world.civs.get(o)
-            if civ is None or civ.is_human or c["name"] in old_names or c["name"] in self.settled_by_order:
+    def _on_ordered_site(self, civ_id: int, city: dict, aware: Awareness) -> bool:
+        """A new city on (or next to) the site its leader ordered: the leader's pick, founded by Civ's AI walking a
+        settler there for it ("Council Settle"). The sites are 4+ tiles from the leader's cities, so it's new."""
+        tile, width = self.orders.get(civ_id, {}).get("settle"), aware.grid[0]
+        if tile is None or not width:
+            return False
+        tx, ty = int(tile) % width, int(tile) // width
+        return hex_step(city["x"], city["y"], tx, ty, width if aware.grid[2] else 0)[0] <= 1
+
+    def _new_cities(self, aware: Awareness, world: World) -> list[tuple[str, frozenset]]:
+        """The cities no look has seen before (known_cities, kept across restarts): the news of each, who chose its
+        site, and for a leader whose city Civ's own AI sited, a notice. The first look ever only learns them."""
+        first = not self.known_cities
+        old_names = {k["name"] for k in self.known_cities.values()} | self.known_other
+        out: list[tuple[str, frozenset]] = []
+        for (o, cid), c in aware.cities.items():
+            key = f"{o}:{cid}"
+            if key in self.known_cities:
                 continue
-            bits = [f"on {c['continent']}"] if c.get("continent") else []
-            close = sorted((d, ob, idb) for oa, ida, ob, idb, d in now.near if (oa, ida) == (o, cid) and ob != o) + \
-                sorted((d, oa, ida) for oa, ida, ob, idb, d in now.near if (ob, idb) == (o, cid) and oa != o)
-            if close:
-                d, other, ocid = min(close)
-                if (other, ocid) in now.cities and other in world.civs:
-                    bits.append(f"{d} tiles from {world.civs[other].leader}'s {now.cities[(other, ocid)]['name']}")
-            others_there = sorted({world.civs[x].leader for (x, _), oc in now.cities.items()
-                                   if x != o and x in world.civs and c.get("continent")
-                                   and oc.get("continent") == c["continent"]})
-            if others_there:
-                bits.append("a continent you share with " + ", ".join(others_there))
-            nid = next(self._nids)
-            self.notices[nid] = {"id": nid, "civ": o, "other": o, "change": "settled", "turn": now.turn,
-                                 "what": (f"Civ's built-in AI founded your new city {c['name']}"
-                                          + (f" ({'; '.join(bits)})" if bits else "")
-                                          + ": you didn't choose that site. If you promised anyone to stay out of "
-                                            "there, they'll see it as your doing unless you explain."),
-                                 "undo": None}
+            civ = world.civs.get(o)
+            if first:
+                by = "before"
+            elif civ is not None and civ.is_human:
+                by = "you"
+            elif c["name"] in self.settled_by_order or self._on_ordered_site(o, c, aware):
+                by = "order"   # Civ's AI walked a settler to the site its leader chose ("Council Settle")
+            else:
+                by = "civ_ai"
+            self.known_cities[key] = {"name": c["name"], "x": c["x"], "y": c["y"], "turn": aware.turn, "by": by}
+            if first or c["name"] in old_names:   # one that changed hands or left the free cities: not new
+                continue
+            out.append(founding(o, cid, c, aware, world.civs))
+            if by == "civ_ai" and civ is not None:
+                out.append((f"Civ's own AI chose where {civ.label} founded {c['name']}, not its leader.",
+                            frozenset({o})))
+                self._notice_city(o, cid, c, aware, world)
+        self.known_other |= set(aware.other_cities)
+        return out
+
+    def _notice_city(self, o: int, cid: int, c: dict, now: Awareness, world: World) -> None:
+        """Tell a leader its new city's site was Civ's own AI's choice, with where it is and who lives close, so
+        it can own it, explain it or apologize."""
+        bits = [f"on {c['continent']}"] if c.get("continent") else []
+        close = sorted((d, ob, idb) for oa, ida, ob, idb, d in now.near if (oa, ida) == (o, cid) and ob != o) + \
+            sorted((d, oa, ida) for oa, ida, ob, idb, d in now.near if (ob, idb) == (o, cid) and oa != o)
+        if close:
+            d, other, ocid = min(close)
+            if (other, ocid) in now.cities and other in world.civs:
+                bits.append(f"{d} tiles from {world.civs[other].leader}'s {now.cities[(other, ocid)]['name']}")
+        others_there = sorted({world.civs[x].leader for (x, _), oc in now.cities.items()
+                               if x != o and x in world.civs and c.get("continent")
+                               and oc.get("continent") == c["continent"]})
+        if others_there:
+            bits.append("a continent you share with " + ", ".join(others_there))
+        nid = next(self._nids)
+        self.notices[nid] = {"id": nid, "civ": o, "other": o, "change": "settled", "turn": now.turn,
+                             "what": (f"Civ's built-in AI founded your new city {c['name']}"
+                                      + (f" ({'; '.join(bits)})" if bits else "")
+                                      + ": you didn't choose that site. If you promised anyone to stay out of "
+                                        "there, they'll see it as your doing unless you explain."),
+                             "undo": None}
+
+    def _note_once(self, text: str) -> None:
+        """A read that failed, in the log once (they're retried every turn: no need to say it every time)."""
+        seen = self.__dict__.setdefault("_noted", set())
+        if text not in seen:
+            seen.add(text)
+            print(text, flush=True)
 
     def _quiet_hook(self) -> None:
         """(Re)install the hook that closes Civ's own AI diplomacy pop-ups, and collect what it closed."""
@@ -3147,9 +4193,22 @@ class Civ6Game:
         except (LuaFailed, GameNotReady):
             return
         for f in _fields(lines, "QD"):
-            if len(f) >= 3 and f[0].isdigit() and f[1].lstrip("-").isdigit():
+            if len(f) >= 3 and f[2] == "UNSTUCK":   # not a message: a leader screen left showing, hidden (CC_UNSTICK)
+                print(f"[quiet] T{f[0]}: a leader screen was still showing after it closed; hidden", flush=True)
+            elif len(f) >= 3 and f[0].isdigit() and f[1].lstrip("-").isdigit():
                 kind = next((v for k, v in QUIET_LABELS.items() if f[2].startswith(k)), "a message")
                 self.quieted.append((int(f[0]), int(f[1]), kind))
+
+    def keep_quiet_hook(self) -> None:
+        """Put the pop-up hook back if it's gone. A save loading starts Civ's Lua over; until the next turn's read
+        reinstalled it, Civ's own AI could put its offers to you past Civ Council. The turn watcher asks every
+        few seconds."""
+        try:
+            hooked = _fields(self.link.run(QUIET_CHECK_LUA, ui=True), "HOOKED")
+        except Exception:   # at the menu, loading, or busy: next time
+            return
+        if not hooked or hooked[0][0] != "true":
+            self._quiet_hook()
 
     def set_quiet_ai(self, on: bool) -> None:
         self.quiet_ai = bool(on)
@@ -3235,6 +4294,10 @@ class Civ6Game:
                           (2, True): "alliance"}.get((fld, new[fld]))
                 if change is None or (change == "friendship" and new[2]):
                     continue
+                if change == "war":   # the mod keeps Civ's own AI from starting wars: one it started is a leak
+                    names = " and ".join(now.civs[x].label if x in now.civs else str(x) for x in pair)
+                    print(f"[war] T{now.turn}: {names} are at war, and no leader ordered it "
+                          "(Civ's own AI, or you)", flush=True)
                 for civ in pair:
                     c = now.civs.get(civ)
                     if c is None or c.is_human or not c.alive:
@@ -3274,8 +4337,10 @@ class Civ6Game:
         visible = self.world().met.get(viewer, set()) | {viewer}
         return [t for t, who in self.events if t in texts and who <= visible]
 
-    def wait_for_turns(self, on_new_turn, stop: threading.Event | None = None, poll: float = 3.0) -> None:
-        """Blocking loop: calls on_new_turn(turn) each time a new turn starts and it's your move again."""
+    def wait_for_turns(self, on_new_turn, stop: threading.Event | None = None, poll: float = 3.0,
+                       on_first=None) -> None:
+        """Blocking loop: calls on_new_turn(turn) each time a new turn starts and it's your move again.
+        on_first(turn): the turn found on start, your move (Civ Council may not have taken it yet)."""
         stop = stop or threading.Event()
         seen = None
         while not stop.is_set():
@@ -3284,9 +4349,14 @@ class Civ6Game:
                 turn, active = int(now[0][0]), now[0][1] == "true"
                 if seen is None:
                     seen = turn
+                    if on_first is not None and active:
+                        on_first(turn)
+                    self.seen_turn = turn   # after: whatever on_first queued for it counts as thinking
                 elif turn > seen and active:
                     seen = turn
                     on_new_turn(turn)
+                    self.seen_turn = turn   # after: the council's work for this turn is queued, Next Turn waits for it
+                self.keep_quiet_hook()   # back at once after a save loads
             except (GameNotReady, LuaFailed, IndexError, ValueError):
                 pass   # game loading, at the menu, or between turns: try again shortly
             stop.wait(poll)
@@ -3308,9 +4378,10 @@ class Civ6Game:
             return False
         return bool(f) and f[0][0] == "ok"
 
-    def pin(self, leader: int, where, label: str) -> ActionResult:
+    def pin(self, leader: int, where, label: str, who: str | None = None, keep: int = MAX_PINS) -> ActionResult:
         """Mark a place on the human player's map with a labelled pin: a tile id from the leader's briefing,
-        or a city's name. Each leader keeps at most MAX_PINS."""
+        or a city's name. Each leader keeps at most `keep` (MAX_PINS). `who` signs the pin instead of the
+        leader's name (your advisor's pins: its own key and name)."""
         tile, x, y = -1, -1, -1
         if isinstance(where, int) or (isinstance(where, str) and where.strip().isdigit()):
             tile = int(where)
@@ -3322,9 +4393,10 @@ class Civ6Game:
                 return ActionResult(False, f"no city called {where!r} to pin")
             x, y = city["x"], city["y"]
         clean = " ".join(re.sub(r"[\x00-\x1f\"\\\[\]]", " ", str(label or "")).split())[:40] or "this spot"
-        name = f"{self.civ(leader).leader}: {clean}"
+        signer = who or self.civ(leader).leader
+        name = f"{signer}: {clean}"
         mine = self.pins.setdefault(int(leader), [])
-        drop = mine[:-(MAX_PINS - 1)] if len(mine) >= MAX_PINS else []
+        drop = mine[:len(mine) - (keep - 1)] if len(mine) >= keep else []
         ours = {p["name"] for pins in self.pins.values() for p in pins} | {name}
         lua_str = lambda t: '"' + t.replace("\\", "\\\\").replace('"', '\\"') + '"'  # noqa: E731
         lua = (f"local TILE, X, Y = {tile}, {x}, {y}\nlocal NAME = {lua_str(name)}\n"
@@ -3339,7 +4411,7 @@ class Civ6Game:
         pid, at = int(f[0][1]), int(f[0][2])
         kept = [p for p in mine if p not in drop and p["tile"] != at and p["id"] != pid]
         self.pins[int(leader)] = kept + [{"id": pid, "tile": at, "name": name}]
-        return ActionResult(True, f"📍 {self.civ(leader).leader} marked a spot on your map: {clean}")
+        return ActionResult(True, f"📍 {signer} marked a spot on your map: {clean}")
 
     def save_state(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -3347,7 +4419,14 @@ class Civ6Game:
                                     "orders": {str(k): v for k, v in self.orders.items()},
                                     "proposals": [asdict(p) for p in self._proposals.values()],
                                     "pins": {str(k): v for k, v in self.pins.items()},
-                                    "renewals": [[a, b, t] for (a, b), t in self.renewals.items()]}))
+                                    "renewals": [[a, b, t] for (a, b), t in self.renewals.items()],
+                                    # decisions Civ's AI made for a leader, still to keep or overrule: a restart
+                                    # mustn't lose them (December 2026: a war Civ's AI started went unannounced)
+                                    "notices": list(self.notices.values()),
+                                    # every city seen and who chose its site: a city founded while Civ Council was
+                                    # away is told all the same (December 2026: several never reached the news)
+                                    "cities": self.known_cities, "other_cities": sorted(self.known_other),
+                                    "settled_by_order": sorted(self.settled_by_order)}))
 
     def load_state(self, path: Path) -> None:
         if path.exists():
@@ -3365,6 +4444,16 @@ class Civ6Game:
                 self._proposals[p.id] = p
             if self._proposals:
                 self._ids = itertools.count(max(self._proposals) + 1)
+            for n in data.get("notices", []):
+                if isinstance(n, dict) and {"id", "civ", "other", "change", "turn", "what"} <= n.keys():
+                    self.notices[int(n["id"])] = {**n, "id": int(n["id"]), "undo": n.get("undo")}
+            if self.notices:
+                self._nids = itertools.count(max(self.notices) + 1)
+            cities = data.get("cities")
+            if isinstance(cities, dict):
+                self.known_cities = {str(k): v for k, v in cities.items() if isinstance(v, dict) and "name" in v}
+            self.known_other = {str(n) for n in data.get("other_cities", []) if n}
+            self.settled_by_order |= {str(n) for n in data.get("settled_by_order", []) if n}
 
 
 VICTORY_TEXT = {
@@ -3429,8 +4518,9 @@ def _deal_items(terms: dict, a_name: str, b_name: str) -> str:
                 items.append(f'{{from={frm}, kind="CITIES", city="{name}", label="the city of {name} from {who}"}}')
         for name, n in t.get("resources", {}).items():
             if re.fullmatch(r"RESOURCE_[A-Z0-9_]+", name):
+                label = resource_name(name).replace("\\", "").replace('"', "")   # the game's own name
                 items.append(f'{{from={frm}, kind="RESOURCES", res="{name}", amount={int(n)}, '
-                             f'label="{name.removeprefix("RESOURCE_").title()} from {who}"}}')
+                             f'label="{label} from {who}"}}')
         if t.get("open_borders"):
             items.append(f'{{from={frm}, kind="AGREEMENTS", sub="OPEN_BORDERS", label="open borders from {who}"}}')
     return "{" + ", ".join(items) + "}"
@@ -3440,7 +4530,7 @@ def _deal_item_text(kind: str, what: str, amount: str) -> str:
     if kind == "GOLD":
         return f"{amount} gold per turn"
     if kind == "RESOURCES":
-        return what.removeprefix("RESOURCE_").replace("_", " ").title() or "a resource"
+        return resource_name(what) if what else "a resource"
     if kind == "AGREEMENTS":
         return "open borders" if what == "OPEN_BORDERS" else "an agreement"
     return kind.lower()

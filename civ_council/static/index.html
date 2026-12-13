@@ -1445,7 +1445,8 @@ function renderMsgs(toBottom) {
     else box.append(el("div", "line " + e.kind, (ICON[e.kind] || "") + e.text));
   }
   if (writer) box.append(el("div", "typing", `${writer.leader} is composing a reply…`));
-  if (S.chan === "advisor" && (S.state.status || "").startsWith("Your advisor")) box.append(el("div", "typing", S.state.status));
+  const advisorBusy = S.state.advisor_status || ((S.state.status || "").startsWith("Your advisor") ? S.state.status : "");
+  if (S.chan === "advisor" && advisorBusy) box.append(el("div", "typing", advisorBusy));
   const mine = grew && last.sender === S.state.me.id;
   if (toBottom || !sameChat || mine || nearBottom) { S.newBelow = false; box.scrollTop = box.scrollHeight; }
   else {

@@ -173,6 +173,21 @@ refusal looked like a 20 s timeout. `Tuner.run` wraps chunks in `(function() ...
   hidden screen ignores the force-close. So our handler un-hides it first
   (ContextPtr:LookUpControl("/InGame/DiplomacyActionView"):SetHide(false)). Opening it from the map and from
   inside the screen both close, with the interface intact.
+- Only while the screen is open (December 2026, turn 101: the screen stuck after Civ's AI had declared war
+  twice). A leader can finish loading after the screen has closed, say when the hook closes an AI session
+  while the leader loads; the hook then un-hid the closed screen (replayed in tests/test_leader_screen.py).
+  It stayed on top for good: Esc and its close button call Close(), and UninitializeView
+  does nothing for a screen that's closed. The screen raises DiplomacyActionView_HideIngameUI when it opens
+  (InitializeView) and DiploScene_SceneClosed when it closes (Close); nothing else in Civ raises either, so
+  the hook tracks those. A closed screen still showing is hidden by hand (SetHide(true), HideLeaderScreen);
+  calling DiplomacyActionView_ShowIngameUI as well is wrong, the HUD came back when it closed.
+- War declarations are DECLARE_FORMAL_WAR, DECLARE_SURPRISE_WAR, DECLARE_HOLY_WAR and so on (no plain
+  DECLARE_WAR): the hook kept none of them until then.
+- Lua state numbers can change while a game runs, not only between sessions. A connection kept from before
+  had InGame's old number, which then named AdvisorPopup: the hook was installed there as well and stayed
+  (handlers can't be removed), and that copy kept showing closed screens. UI Lua now checks
+  ContextPtr:GetID() first (`in_state`) and the link finds the states again when it's wrong. GameCore_Tuner
+  has no ContextPtr, and reading an unset global there is an error.
 
 ## Probe 15: more decisions for the leaders?
 - City focus: GameCore `city:GetCitizens():SetFavoredYield(YieldTypes.X, bool)` / `IsYieldFavored` work for AI
@@ -204,3 +219,52 @@ refusal looked like a 20 s timeout. `Tuner.run` wraps chunks in `(function() ...
   REPLAYDATASET_SCOREPERTURN, TOTALCITIESBUILT, SCIENCEPERTURN, CULTURE, TOTALGOLD, TOTALWARSDECLARED,
   TOTALCITIESCAPTURED. `GameSummary.CoalesceDataSet(i, GameConfiguration.GetStartTurn(), Game.GetCurrentGameTurn())`
   returns {player id: {value per turn}}. Not used yet (standings charts would use it).
+
+## Probe 18: Civ's own AI kept from starting wars (December 2026)
+- How it went to war on its own: DiplomaticStateActions rows for DIPLOACTION_DECLARE_*_WAR with AiAllowed=1; the
+  opinion state machine (DiplomaticStateTransitions DIPLO_STATE_DENOUNCED -> DIPLO_STATE_WAR, `GoToWar`); and deals
+  between AIs with Joint War items. Turn 100 was the last: America and Greece agreed a deal (a relic, gold,
+  Joint War both ways) and both declared war on the human ("Joint War" in DiplomacySummary.csv).
+- No veto hook exists (Civ 5's GameEvents.CanDeclareWar has no Civ 6 counterpart; the GameEvents in GameCore cover
+  turns, cities, units and combat). Gameplay scripts loaded by a mod do get GameEvents; the tuner's
+  GameCore_Tuner is a separate state, hence probe 2.
+- The CivCouncil mod's UpdateDatabase (`Data/CivCouncil_WarByLeaders.sql`): AiAllowed=0 on every declaration and on
+  defensive pacts, no Joint War in any state, no transition into war. AiAllowed is the AI's own filter: the
+  human keeps every declaration. In the running game `CanDeclareWarOn` is unchanged by it (27 AI pairs could
+  declare, 22 were blocked by friendship and the like, none for no reason), so a leader's war goes through
+  the bridge as before.
+- AffectsSavedGames=0: applied whenever a save loads, and a save made with it loads without it. Civ reads
+  .modinfo files only when it starts ("Discovering new mods" once in Modding.log), so a changed .modinfo needs
+  Civ restarted; a loaded game shows "Applying Component - CivCouncil_WarByLeaders (UpdateDatabase)".
+- Attack operations don't honour AiAllowed. On turn 108, with the rows above in place, Greece's "Attack Enemy
+  City" operation (tree "Early City Assault") had its army ready and declared a surprise war on Brazil
+  (AI_Operation.csv, DiplomacySummary.csv "Surprise"). Their `Operation Diplomacy` node with `Desires War`
+  (TreeData DefnId 2; trees "Early City Assault" and "Siege City Assault") asks for the war, so the mod sets it
+  to 0. The operations still fight once at war ("Is At War" branches).
+- Civ rebuilds the gameplay database (Cache/DebugGameplay.sqlite) on every load, so a changed .sql file takes
+  effect on the next load; only a changed .modinfo needs Civ restarted.
+- A war no leader ordered prints "[war] ... no leader ordered it" in logs/civ-council.log.
+
+## Probe 19: a settle operation aimed by script (December 2026, withdrawn: it froze the game)
+- Civ's AI builds settlers for its own "Settle New City" operation (AI_Operation.csv: "Contract for: UNIT_SETTLER"),
+  so turning that operation off would leave AI civs without settlers.
+- A copy of it with TARGET_SCRIPT_SUPPLIED ("Council Settle", tree "Settle City Op", as Firaxis's Pirates scenario
+  aims its treasure fleets) was accepted: `Ai_Military:StartScriptedOperationWithTargetAndRally("Council Settle",
+  -1, site, rally)` started it for five civs ("Council Settle, Started", then "Not Ready" while recruiting).
+- Then a leader declared war through the bridge (turn 133) and Civ froze for good: the main loop (WinMain) sat in
+  `Platform::JobManager::Wait` inside GameCore_Base.dll, and a TBB worker running that job was in
+  `Lua::Details::CCallWithErrorHandling`, waiting on a mutex (sampled with /usr/bin/sample). A job that calls into
+  Lua while the main loop holds Lua's lock: the script-supplied target is the only such call we had added.
+  Every tuner command timed out from then on.
+- Withdrawn. Don't use TARGET_SCRIPT_SUPPLIED, or any AI hook that calls Lua, from Civ Council.
+- What works (turns 133-139): "Council Settle" with an ordinary TARGET_SETTLE_LOCATION target and AllowTargetUpdate 0,
+  started by the bridge like the "attack" order's operation. Civ accepted it ("Council Settle, Started"), contracted
+  settlers ("Contract for: UNIT_SETTLER"), recruited escorts and walked settler and escort to a rally point by the
+  leader's site. With "Settle New City" no longer allowed nor triggered (TRIGGER_SETTLE_SPOT), the AI's own settle
+  operations left in the save ended once ready ("Operation complete") without founding, and their settlers were
+  taken by the leaders' plans. Where a civ had no free settler the plan stays "Not Ready" in AI_Operation.csv with
+  nothing else there: AI_Behavior_Trees.csv shows why ("Find Available Unit ... FAILURE, Seeking: UNIT_SETTLER",
+  then "Contract ... running", "Build Unit, UNIT_SETTLER: Building"), and City_BuildQueue.csv which city builds it.
+  The bridge tells the leader that (SETTLE_OP_LUA reads the cities' production).
+- `UnitManager.MoveUnit(unit, x, y)` and `PlaceUnit(unit, x, y)` exist in GameCore_Base.dll (not used by Firaxis's
+  scripts); modders report MoveUnit reliable only for one adjacent tile at a time. Untested here.

@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "bridge"))
 import civ6_game as cg  # noqa: E402
@@ -73,7 +76,8 @@ AGES_LINES = ["ERANEXT|0", "AGE|0|normal|40|24|36", "AGE|1|golden|12|30|42", "AG
               "VIC|VICTORY_DEFAULT", "TAKEN|1|131073|Sao Paulo|0|false"]
 
 SITE_LINES = ["SITE|6291|37|59|8|5|Beja|7|RESOURCE_WHALES,RESOURCE_WHALES||1|false|true|false|32|59|Zealandia",
-              "SITE|5446|40|51|8|5|Beja|4|RESOURCE_WINE|RESOURCE_IRON|3|true|true|false"]
+              "SITE|5446|40|51|8|5|Beja|4|RESOURCE_WINE|RESOURCE_IRON|3|true|true|false",
+              "SITE|1446|20|17|5|4|Beja|4|RESOURCE_TEA||0|false|true|true|18|15|Zealandia|3|2,9"]
 
 TILE_LINES = ["TILE|4740|76|44|Plains||false|0|1|3", "TILE|4632|74|43|Grassland|Woods|true|1|0|6"]
 
@@ -110,12 +114,17 @@ class FakeLink:
                 return [self.replies.get(kind, "RES|ok|done")]
         if "RESEARCHING|" in lua:
             return OPTIONS_LINES
+        if ui and "GetOperationTargets" in lua and "local JOBS" in lua:   # all cities and districts at once
+            jobs = re.findall(r'\{(\d+), "(\w+)"\}', lua.split("local JOBS", 1)[1].split("\n", 1)[0])
+            return [line.replace("TILE|", f"TILE|{c}|{d}|", 1) for c, d in jobs for line in TILE_LINES]
         if ui and "GetOperationTargets" in lua:
             return TILE_LINES
         if ui and "GetAllMomentsData" in lua:
             return list(self.moments)
         if ui and "HasDarkAge" in lua:
             return list(self.ages)
+        if ui and "TREATYOK" in lua:   # friendship timers: their own read now
+            return [x for x in self.ages if x.startswith(("TREATY|", "FRLIMIT|"))] + ["TREATYOK|ok"]
         if ui and "GetWorldCongress" in lua:
             return list(self.congress)
         if ui and 'print("FRESH|"' in lua:
@@ -141,6 +150,9 @@ class FakeLink:
         if "GameEvents.GiftUnit.Call" in lua:
             self.calls.append(lua)
             return [self.replies.get("gift", "RES|ok|2|Tank")]
+        if '"Council Settle"' in lua:   # the mod's settle plan; a game without the mod refuses it
+            self.calls.append(lua)
+            return [self.replies.get("settle_op", "RES|refused|-1")]
         for key, marker in (("attack", '"Attack Enemy City"'), ("settle", "UnitManager.Kill"),
                             ("embassy", "SetHasEmbassyAt")):
             if marker in lua:
@@ -371,6 +383,43 @@ def test_web_server_runs_one_catch_up_turn_when_civ_moves_on():
     assert len(calls) == 2           # the turn in progress, plus exactly one catch-up turn
 
 
+def test_your_advisor_reads_the_new_turn_at_once_while_the_leaders_think():
+    import threading
+    from civ_council.advisor import Advisor
+    from civ_council.web import Server
+    g, link = make_game()
+    gate, started = threading.Event(), threading.Event()
+
+    def slow(system, messages):
+        started.set()
+        gate.wait(5)
+        return "{}"
+
+    class Picks:
+        name = "claude-code:sonnet"
+
+        def complete(self, system, messages, max_tokens=1200):
+            return json.dumps({"headline": "Build a granary.", "research": {"pick": "TECH_POTTERY", "why": "food"}})
+    agents = {1: LeaderAgent(1, persona_for("LEADER_PEDRO", "Pedro II", "Brazil"), ScriptedClient(slow))}
+    c = Council(g, agents, human_id=0, summarize_after=0)
+    c.advisor = Advisor(Picks())
+    srv = Server(c)
+    srv.new_game_turn(61)
+    assert started.wait(5)                                    # Pedro is thinking...
+    for _ in range(250):
+        if any(e["kind"] == "picks" for e in c.entries):
+            break
+        threading.Event().wait(0.02)
+    picks = [e for e in c.entries if e["kind"] == "picks"]
+    assert [e["turn"] for e in picks] == [61]                 # ...and your picks for turn 61 are already in
+    gate.set()
+    for _ in range(250):
+        if srv.pending == 0 and srv.advisor_pending == 0:
+            break
+        threading.Event().wait(0.02)
+    assert len([e for e in c.entries if e["kind"] == "picks"]) == 1   # once: not again after the leaders
+
+
 def test_parallel_leaders_act_in_a_fixed_order():
     import time
     g, _ = make_game()
@@ -536,6 +585,24 @@ def test_civ_ai_peace_is_flagged_and_can_be_overruled():
     assert g.notices == {}                                           # the leader's own war isn't flagged
 
 
+def test_decisions_civs_ai_made_survive_a_restart(tmp_path):
+    """December 2026: Civ's AI started a war, and Civ Council restarted before the leaders' turn: they never heard."""
+    g, link = make_game()
+    g.end_turn()
+    link.world = [l.replace("REL|1|2|true", "REL|1|2|false") for l in link.world]
+    g.end_turn()                                                     # nobody ordered this peace
+    g.save_state(tmp_path / "game_state.json")
+    again, link2 = make_game()                                       # Civ Council started again
+    again.load_state(tmp_path / "game_state.json")
+    [n] = again.steering_options(1)["decided_without_you"]
+    assert "made peace with Eleanor" in n["what"] and n["to_overrule"] == "go back to war"
+    assert len(again.steering_options(2)["decided_without_you"]) == 1
+    assert again.set_orders(1, {"overrule": [n["id"]]}) == [
+        "overrule: Pedro II of Brazil overruled its advisors and chose to go back to war "
+        "with Eleanor of Aquitaine of France."]
+    assert next(again._nids) > max(n["id"] for n in g.notices.values())   # new ones get new numbers
+
+
 def test_changes_a_leader_ordered_are_not_flagged():
     g, link = make_game()
     g.end_turn()
@@ -543,6 +610,19 @@ def test_changes_a_leader_ordered_are_not_flagged():
     link.world.append("REL|0|1|true|false|false")
     g.end_turn()
     assert g.notices == {}
+
+
+def test_a_war_no_leader_ordered_shows_in_the_log(capsys):
+    """The mod keeps Civ's own AI from starting wars (CivCouncil_WarByLeaders.sql): one that starts anyway is a leak."""
+    g, link = make_game()
+    g.end_turn()
+    assert g.apply(1, {"type": "declare_war", "target": 0}).ok
+    link.world.append("REL|0|1|true|false|false")
+    g.end_turn()
+    assert "[war]" not in capsys.readouterr().out                    # the leader's own war
+    link.world.append("REL|0|2|true|false|false")
+    g.end_turn()
+    assert "are at war, and no leader ordered it" in capsys.readouterr().out
 
 
 def test_war_with_the_human_cannot_be_undone_from_the_ai_side():
@@ -839,9 +919,14 @@ def test_city_sites_and_settling_waits_for_a_settler():
     g, link = make_game()
     sites = g.steering_options(1)["city_sites"]
     assert sites[0] == {"tile": 6291, "where": "5 tiles east of Beja", "continent": "Zealandia",
-                        "resources_nearby": ["Whales", "Whales"], "features": ["coast"]}
+                        "resources_nearby": ["Whales", "Whales"], "features": ["coast"],
+                        "tiles_to_nearest_foreign_city": 7}
     assert sites[1]["where"] == "5 tiles from Beja"          # an older reply without positions still reads
     assert "Iron" in sites[1]["resources_nearby"] and "fresh water" in sites[1]["features"]
+    # right by others' borders: their tiles in its first two rings won't be the new city's
+    assert sites[2]["tiles_around_owned_by_others"] == 3
+    assert sites[2]["next_to_borders_of"] == ["Eleanor of Aquitaine", "a city-state"]
+    assert "next_to_borders_of" not in sites[0]
     assert g.set_orders(1, {"settle": 999}) == ["settle: tile 999 isn't one of your city_sites"]
     link.replies["settle"] = "RES|wait|your nearest settler is 12 tiles away"
     assert g.set_orders(1, {"settle": 6291}) == ["settle: site saved; your nearest settler is 12 tiles away"]
@@ -850,6 +935,60 @@ def test_city_sites_and_settling_waits_for_a_settler():
     assert any("settle: founded Recife" in n for n in g.reapply_orders())
     assert "settle" not in g.orders[1]
     assert any("founded Recife" in e for e in g.snapshot(0)["recent_events"])
+
+
+def test_civs_ai_walks_a_settler_to_the_site_the_leader_picked():
+    """The mod's "Council Settle": Civ's own settle plan, aimed at the leader's site (a game without it: above)."""
+    g, link = make_game()
+    link.replies["settle_op"] = "RES|sent|7"
+    assert g.set_orders(1, {"settle": 6291}) == [
+        "settle: site saved; Civ's AI is sending a settler there (one is built first if you have none)"]
+    assert "local P, TILE, START = 1, 6291, true" in link.calls[-1]
+    assert g.orders[1]["settler_sent"] == {"tile": 6291, "turn": g.turn, "plan": cg.SETTLE_PLAN}
+    link.replies["settle_op"] = "RES|wait|a settler is being built in Rio, 6 turns to go"
+    assert any(f"settle: site saved; a settler is being built in Rio, 6 turns to go (sent on turn {g.turn})" in n
+               for n in g.reapply_orders())
+    assert "local P, TILE, START = 1, 6291, false" in link.calls[-1]   # sent once, not again every turn
+    link.replies["settle_op"] = "RES|ok|founded Recife"
+    assert any("settle: founded Recife" in n for n in g.reapply_orders())
+    assert "settle" not in g.orders[1] and "settler_sent" not in g.orders[1]
+
+
+def test_a_settler_is_sent_again_when_no_city_comes_and_a_gone_site_is_dropped():
+    g, link = make_game()
+    link.replies["settle_op"] = "RES|sent|7"
+    g.set_orders(1, {"settle": 6291})
+    g.orders[1]["settler_sent"]["turn"] -= cg.SETTLE_PATIENCE        # long ago: its settler may have been lost
+    g.reapply_orders()
+    assert "local P, TILE, START = 1, 6291, true" in link.calls[-1]
+    g.orders[1]["settler_sent"] = {"tile": 6291, "turn": g.turn}              # from the withdrawn plan: sent again
+    g.reapply_orders()
+    assert "local P, TILE, START = 1, 6291, true" in link.calls[-1]
+    link.replies["settle_op"] = "RES|no|that site can't be settled any more"
+    assert any("that site can't be settled any more" in n for n in g.reapply_orders())
+    assert "settle" not in g.orders[1] and "settler_sent" not in g.orders[1]
+
+
+def test_the_settle_plan_lua_compiles():
+    lua51 = pytest.importorskip("lupa.lua51")
+    L = lua51.LuaRuntime()
+    for chunk in (cg.SETTLE_OP_LUA, cg.SETTLE_LUA, cg.SITES_LUA, cg.TILES_ALL_LUA, cg.TYPE_NAMES_LUA):
+        L.execute("local f = function()\n" + chunk + "\nend")   # compiled, not run
+
+
+def test_district_sites_are_read_in_one_go_for_all_cities():
+    """A read per city and district was most of a turn (351 reads, 46 s): one read per leader now."""
+    g, link = make_game()
+    g.steering_options(1)
+    reads = [c for c in link.calls if "GetOperationTargets" in c]
+    assert len(reads) == 1 and '{131073, "DISTRICT_CAMPUS"}' in reads[0]
+
+
+def test_the_settle_plan_never_has_a_script_supplied_target():
+    """With a target a script supplies, Civ's AI called into Lua from a worker thread and the game froze (probe 19).
+    The bridge's plan gives the site the way the "attack" order does: no hook, no Lua."""
+    assert "TARGET_SCRIPT_SUPPLIED" not in cg.SETTLE_OP_LUA and "GameEvents" not in cg.SETTLE_OP_LUA
+    assert '"Council Settle", -1, TILE, rally' in cg.SETTLE_OP_LUA
 
 
 def test_embassies_follow_civs_rules():
@@ -909,8 +1048,8 @@ def test_public_messages_only_reach_leaders_who_met_you_and_get_public_and_priva
     c = Council(g, agents, human_id=0, summarize_after=0)
     c.say("all", "england comes in peace")
     assert 1 in seen and 3 not in seen                     # Gilgamesh never met England: he didn't hear it
-    assert "everyone is watching" in seen[1] and "is a stage" in agents[1].system_prompt()
-    assert "Most public replies need nothing more" in seen[1]
+    assert "Answer in public" in seen[1] and "is a stage" in agents[1].system_prompt()
+    assert "goes to them privately" in seen[1]          # words to the one who spoke: to them, not to everyone
     world = [e["text"] for e in c.entries if e["channel"] == WORLD and e.get("kind") == "message"]
     private = [e["text"] for e in c.entries if e["channel"] == 1 and e.get("kind") == "message"]
     assert "england is welcome here" in world
@@ -1133,6 +1272,24 @@ def test_a_city_civs_ai_founded_is_flagged_but_one_the_leader_chose_is_not():
     assert len(flagged) == 1 and flagged[0]["to_overrule"] == "can't be undone"
     assert flagged[0]["what"].startswith("Civ's built-in AI founded your new city Manaus "
                                          "(on Africa; 2 tiles from Elizabeth I's London; a continent you share with Elizabeth I)")
+
+
+def test_a_city_civs_ai_founds_on_the_leaders_site_is_the_leaders():
+    """"Council Settle" founds the city in Civ's own turn, before the bridge looks: it's still the leader's pick."""
+    g, link = make_game()
+    link.aware = list(AWARE_LINES) + ["GRID|106|66|true"]
+    g.end_turn()                                           # baseline
+    site = 10 * 106 + 31                                   # (31, 10), next to where the city goes
+    g.orders[1] = {"settle": site, "settler_sent": {"tile": site, "turn": 60}}
+    link.world[0] = "TURN|61|0|-1757092276"
+    link.aware = link.aware + ["CT|1|200|Recife|30|10"]
+    texts = g.end_turn()
+    assert g.steering_options(1)["decided_without_you"] == []
+    assert any("founded the city of Recife" in t for t in texts) and not any("Civ's own AI chose" in t for t in texts)
+    assert g.known_cities["1:200"]["by"] == "order"
+    link.replies["settle_op"] = "RES|ok|founded Recife"          # the next look at the order: the city is there
+    assert any("settle: founded Recife" in n for n in g.reapply_orders())   # said in the leader's orders, as before
+    assert "settle" not in g.orders[1] and "settler_sent" not in g.orders[1] and "Recife" in g.settled_by_order
 
 
 def test_war_can_be_declared_right_after_a_peace_and_says_so():
@@ -1405,7 +1562,8 @@ def test_civs_own_ai_popups_are_closed_and_reported(tmp_path):
     link.quieted = ["QD|61|1|MAKE_DEAL", "QD|61|1|MAKE_DEAL", "QD|61|1|KUDO", "QD|61|1|YOU_OPENED"]
     link.world[0] = "TURN|61|0|-1757092276"
     c.on_new_turn()
-    [note] = [e for e in c.entries if e["kind"] == "info" and e["channel"] == 1 and "Civ's own AI" in e["text"]]
+    [note] = [e for e in c.entries if e["kind"] == "info" and e["channel"] == "minds" and "Civ's own AI" in e["text"]]
+    assert not [e for e in c.entries if e["channel"] == 1 and "Civ's own AI" in str(e["text"])]   # not in your chat
     assert note["text"].startswith("Civ's own AI sent you a trade offer, praise for Pedro II; Civ Council closed it")
     g.set_quiet_ai(False)
     assert "local QUIET, BLOCK = false, true" in link.quiet_calls[-1]
@@ -1481,3 +1639,33 @@ def test_civs_historic_moments_fill_the_story_back_to_turn_1():
     assert [(h["turn"], h["kind"]) for h in c.history] == [(18, "moment"), (30, "war"), (41, "moment")]
     first = c.history[0]
     assert first["by"] == 1 and first["civs"] == [1] and first["score"] == 2
+
+
+# ---- every new city, and who chose its site ---------------------------------------------------------------------
+def test_a_city_founded_while_civ_council_was_away_is_still_news(tmp_path):
+    """New cities are told from the cities known (kept in the state), not from last turn's look: one founded while
+    Civ Council restarted reached nobody before (December 2026)."""
+    g, link = make_game()
+    g.end_turn()                                           # the first look ever only learns them
+    assert g.known_cities and all(c["by"] == "before" for c in g.known_cities.values())
+    g.save_state(tmp_path / "game_state.json")
+    link.world[0] = "TURN|61|0|-1757092276"
+    link.aware = link.aware + ["CT|1|200|Recife|30|10", "CT|0|300|Bath|9|9"]
+    g2 = Civ6Game(link=link, cache_seconds=0)              # Civ Council started again
+    g2.load_state(tmp_path / "game_state.json")
+    texts = g2.end_turn()                                  # its first look: no last turn to compare with
+    assert "T61: Pedro II of Brazil founded the city of Recife." in texts
+    assert "T61: Civ's own AI chose where Pedro II of Brazil founded Recife, not its leader." in texts
+    assert "T61: Elizabeth I of England founded the city of Bath." in texts   # you: no word about who chose
+    assert not any("chose where Elizabeth" in t for t in texts)
+    assert g2.known_cities["1:200"]["by"] == "civ_ai" and g2.known_cities["0:300"]["by"] == "you"
+    [notice] = g2.steering_options(1)["decided_without_you"]
+    assert notice["what"].startswith("Civ's built-in AI founded your new city Recife")
+    link.world[0] = "TURN|62|0|-1757092276"
+    assert not any("Recife" in t for t in g2.end_turn())   # told once
+
+
+def test_the_line_about_who_chose_a_site_is_in_russian_too():
+    from civ_council import words
+    assert words.localize("Civ's own AI chose where Gandhi of India founded Kolar, not its leader.", "ru") == \
+        "Место для города Kolar выбрал сам ИИ Civ, а не Gandhi (India)."

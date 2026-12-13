@@ -46,14 +46,15 @@ def build(args) -> Council:
         players.append(Civ(i, p.civ, p.leader, military=8 + (i * 3) % 7))
         provider = mixes[(i - 1) % 3] if args.mix else args.provider
         model = per_leader.get(key, None if args.mix else args.model)
-        client = make_client(provider, model, args.base_url, getattr(args, "claude_bin", None))
+        client = make_client(provider, model, args.base_url, getattr(args, "claude_bin", None), think=False)
         agents[i] = LeaderAgent(i, p, client, voice=getattr(args, "voice", "casual"),
                                 talk_client=_talk_client(args, provider, model))
         agents[i].strategy_client = _strategy_client(args, provider, model, client)
         if getattr(args, "deep_strategy_every", None) is not None:
             agents[i].deep_every = args.deep_strategy_every
     game = MockGame(players, seed=args.seed)
-    council = Council(game, agents, human_id=0, spy=args.spy, summarize_after=args.summarize_after)
+    council = Council(game, agents, human_id=0, spy=args.spy, summarize_after=args.summarize_after,
+                      language=getattr(args, "language", "auto"))
     council.advisor = _advisor(args, council)
     council.llm_factory = _llm_factory(args)
     return council
@@ -64,8 +65,8 @@ def _llm_factory(args):
     differently, so their models stay as started)."""
     if args.provider != "claude-code":
         return None
-    def make(model: str, timeout: float | None = None):
-        client = make_client(args.provider, model, args.base_url, getattr(args, "claude_bin", None))
+    def make(model: str, timeout: float | None = None, think: bool = True):
+        client = make_client(args.provider, model, args.base_url, getattr(args, "claude_bin", None), think=think)
         if timeout and hasattr(client, "timeout"):
             client.timeout = timeout
         return client
@@ -80,8 +81,10 @@ def _advisor(args, council):
         return None
     provider = "fake" if args.provider == "fake" else args.provider
     if pick is None:
-        client = _talk_client(args, provider, args.model) or make_client(provider, args.model, args.base_url,
-                                                                         getattr(args, "claude_bin", None))
+        talk = _talk_client(args, provider, args.model)
+        client = (make_client(provider, talk.model, args.base_url, getattr(args, "claude_bin", None))
+                  if talk is not None and hasattr(talk, "model") else talk) \
+            or make_client(provider, args.model, args.base_url, getattr(args, "claude_bin", None))
     else:
         client = make_client(provider, pick, args.base_url, getattr(args, "claude_bin", None))
     if hasattr(client, "timeout"):
@@ -102,7 +105,7 @@ def _strategy_client(args, provider: str, model: str | None, client):
         return None
     if pick == "same" or pick == (model or ""):
         return client
-    return make_client(provider, pick, args.base_url, getattr(args, "claude_bin", None))
+    return make_client(provider, pick, args.base_url, getattr(args, "claude_bin", None), think=False)
 
 
 def _talk_client(args, provider: str, model: str | None):
@@ -115,7 +118,7 @@ def _talk_client(args, provider: str, model: str | None):
         talk = "sonnet"
     if not talk or talk == "same" or talk == (model or ""):
         return None
-    client = make_client(provider, talk, args.base_url, getattr(args, "claude_bin", None))
+    client = make_client(provider, talk, args.base_url, getattr(args, "claude_bin", None), think=False)
     if hasattr(client, "timeout"):
         client.timeout = 45   # you're waiting on this one (it answers in ~4s, 9 at most): a stuck call is
                               # tried once more, then the regular model answers instead
@@ -142,15 +145,16 @@ def build_civ6(args) -> Council:
         names, text = agendas.get(c.id, ("", ""))
         persona = persona_for(game.leader_type(c.id), c.leader, c.name, names, text)
         model = per_leader.get(persona.key, args.model)
-        client = make_client(args.provider, model, args.base_url, getattr(args, "claude_bin", None))
+        client = make_client(args.provider, model, args.base_url, getattr(args, "claude_bin", None), think=False)
         agents[c.id] = LeaderAgent(c.id, persona, client, voice=getattr(args, "voice", "casual"),
                                    talk_client=_talk_client(args, args.provider, model))
         agents[c.id].strategy_client = _strategy_client(args, args.provider, model, client)
         if getattr(args, "deep_strategy_every", None) is not None:
             agents[c.id].deep_every = args.deep_strategy_every
     council = Council(game, agents, human_id=game.local_player, spy=args.spy,
-                      summarize_after=args.summarize_after, parallel=min(5, max(1, len(agents))),
-                      memory_dir=Path("memories") / f"civ6-{game.game_id}")
+                      summarize_after=args.summarize_after, parallel=max(1, len(agents)),   # every leader at once
+                      memory_dir=Path("memories") / f"civ6-{game.game_id}",
+                      language=getattr(args, "language", "auto"))
     council.advisor = _advisor(args, council)
     council.llm_factory = _llm_factory(args)
     council.load_memories(council.memory_dir)   # (also your Settings: models, the advisor switch)   # leaders remember you from earlier sessions of this game
@@ -190,6 +194,8 @@ def make_parser(description: str = "Talk, scheme and fight with AI leaders.") ->
     ap.add_argument("--civ", default="Your Empire")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--spy", action="store_true", help="see private AI-to-AI messages")
+    ap.add_argument("--language", default="auto",
+                    help="what your advisor and Civ's notifications speak: auto (the game's language), en, ru...")
     ap.add_argument("--voice", default="casual", choices=["casual", "roleplay"],
                     help="casual = leaders chat like modern players (default); roleplay = speak like the historical leader")
     ap.add_argument("--summarize-after", type=int, default=70,

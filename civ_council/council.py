@@ -20,9 +20,11 @@ from pathlib import Path
 
 from .advisor import ADVISOR, picks_text
 from .agent import Decision, LeaderAgent
-from .game import PROPOSAL_ACTIONS, ActionResult, Civ, Game, deal_terms, proposal_label, side_text
+from .words import localize as localize_line
+from .game import (ACCESS_COSTS, PROPOSAL_ACTIONS, PROPOSAL_LABELS, ActionResult, Civ, Game, deal_summary, deal_terms,
+                   proposal_label, side_text)
 from .memory import LeaderMemory
-from .pacts import PACT_ACTIONS, GroupPact, PactBook
+from .pacts import PACT_ACTIONS, GroupPact, PactBook, min_distance
 from .personas import PERSONAS
 
 ALL = "all"
@@ -31,6 +33,26 @@ NEWS = "news"      # a digest each turn of what you'd know happened (World News)
 SPY = "spy"
 MINDS = "minds"   # each leader's private reasoning, model and plan: a peek behind the curtain
 
+ADVISOR_PIN = -1   # your advisor's pin on your map: kept apart from the leaders' (keyed by their civ ids)
+
+# Headlines of the messages Civ Council puts in Civ's own notification stack, in the game's language
+NOTIFY_WORDS = {
+    "en": {"offer": "Offer from {name} (Civ Council)", "world": "{name}, to everyone (Civ Council)",
+           "group": "{name} in {group} (Civ Council)", "private": "{name} writes to you (Civ Council)",
+           "advisor": "Your advisor (Civ Council)", "advisor_who": "Advisor", "settle_pin": "city site"},
+    "ru": {"offer": "Предложение: {name} (Совет цивилизаций)", "world": "{name} обращается ко всем (Совет цивилизаций)",
+           "group": "{name} в чате «{group}» (Совет цивилизаций)", "private": "{name} пишет вам (Совет цивилизаций)",
+           "advisor": "Советник (Совет цивилизаций)", "advisor_who": "Советник", "settle_pin": "место для города"},
+}
+
+
+STANCE_OFFERS = ("propose_friendship", "propose_alliance", "make_peace")   # yours: answered in your chat
+ACCESS_NOUNS = {"send_delegation": "delegation", "open_embassy": "embassy"}
+
+
+def _cap(name: str) -> str:
+    """A name or "you" at the start of a sentence: the first letter up, the rest as it is ("Педру II", not "Педру ii")."""
+    return name[:1].upper() + name[1:]
 
 CHAT_KEEP = 3000
 HISTORY_KEEP = 20000   # the game's story for the History page: kept far longer than the chat
@@ -119,14 +141,22 @@ class Council:
     feed: list[str] = field(default_factory=list)      # printable lines, for the terminal
     entries: list[dict] = field(default_factory=list)  # structured, for the browser
     status: str = ""             # e.g. "Gilgamesh is thinking…", shown while LLMs work
+    advisor_status: str = ""     # your advisor's own: it answers on its own worker, while leaders may be thinking
+    _advisor_lock: threading.Lock = field(default_factory=threading.Lock)   # one advisor call at a time
     _inbox: dict[int, list[dict]] = field(default_factory=dict)
     _pair_count: dict[tuple[int, int], int] = field(default_factory=dict)
+    _timing: dict | None = None   # where the turn being taken spends its time (on_new_turn logs it)
     _ids: itertools.count = field(default_factory=lambda: itertools.count(1))
     groups: dict[str, dict] = field(default_factory=dict)   # "g1" -> {id, name, members, member_names}
     memory_dir: Path | None = None   # if set, memories (and game state) are saved here after every turn
     parallel: int = 1                # leaders thinking at once on a turn (each is a slow LLM call)
     _save_lock: threading.RLock = field(default_factory=threading.RLock)
     _mail_lock: threading.RLock = field(default_factory=threading.RLock)   # inboxes: web thread + worker
+    # The leaders' talk among themselves after their turn or an answer to you: handed to `background` (the server's
+    # worker that Next Turn doesn't wait for); None runs it at once. One round at a time (_chatter_lock), and a
+    # new turn's decisions wait for a round under way.
+    background: object = None
+    _chatter_lock: threading.Lock = field(default_factory=threading.Lock)
     review_every: int = 5            # real game: each leader reviews its empire at least this often (0 = never)
     _last_review: dict[int, int] = field(default_factory=dict)
     pacts: PactBook = field(default_factory=PactBook)   # agreements in words (vassals, borders, joint wars...)
@@ -136,6 +166,7 @@ class Council:
     usage: list[dict] = field(default_factory=list)   # every model call: turn, leader, model, purpose, seconds, tokens
     advisor: object | None = None   # your own Claude advisor (advisor.Advisor): the Advisor channel and its picks
     advisor_on: bool = True         # the browser's switch: off = no picks, no answers, no usage
+    language: str = "auto"          # what your advisor and Civ's notifications speak: "auto" = the game's language
     llm_factory: object | None = None   # model name -> a new client (set by the builder), for switching models live
     models: dict = field(default_factory=dict)   # models chosen in the browser's Settings (saved per game)
     history: list[dict] = field(default_factory=list)   # [{turn, kind, text, civs}]: wars, deals, pacts... (History page)
@@ -314,13 +345,13 @@ class Council:
             return ActionResult(False, p)
         me = self._group_name(who)
         if not accept:
-            self._gp_record(p, f"{me.capitalize()} turned down the group pact {p.key} ({p.title}), so it won't happen.",
+            self._gp_record(p, f"{_cap(me)} turned down the group pact {p.key} ({p.title}), so it won't happen.",
                             "error", sender=None if who == self.human_id else who)
             if p.a in self.agents:
                 self.agents[p.a].note_setback(self.game.turn, f"{me} turned down your group pact {p.key} ({p.title})")
             return ActionResult(True, "declined")
         if p.status == "offered":
-            self._gp_record(p, f"{me.capitalize()} agreed to the group pact {p.key} ({p.title}). Still waiting for "
+            self._gp_record(p, f"{_cap(me)} agreed to the group pact {p.key} ({p.title}). Still waiting for "
                                f"{self._gp_names(p.waiting_for())}.", "info", sender=None if who == self.human_id else who)
             return ActionResult(True, "agreed; waiting for the others")
         self._gp_record(p, f"Group pact {p.key} agreed by everyone ({self._gp_names(p.members)}): {self._gp_text(p)}",
@@ -352,7 +383,7 @@ class Council:
         p = self.pacts.leave_group_pact(key, who, self.game.turn)
         if isinstance(p, str):
             return ActionResult(False, p)
-        me = self._group_name(who).capitalize()
+        me = _cap(self._group_name(who))
         sender = None if who == self.human_id else who
         why = f" ({str(note).strip()[:200]})" if str(note or "").strip() else ""
         if p.status in ("declined", "expired") and p.closed == self.game.turn and p.by == who:
@@ -397,22 +428,22 @@ class Council:
             if not yes:
                 return ActionResult(False, f"there's no vote on {them} to vote against")
             v = votes[str(t)] = {"yes": [voter], "no": [], "turn": self.game.turn, "by": voter}
-            self._group_note(g, f"{me.capitalize()} called a vote to remove {them} from the group "
+            self._group_note(g, f"{_cap(me)} called a vote to remove {them} from the group "
                                 f"({self._votes_needed(g, t)} of {len(g['members']) - 1} yes votes needed).", sender=sender)
         else:
             for side in ("yes", "no"):
                 if voter in v[side]:
                     v[side].remove(voter)
             v["yes" if yes else "no"].append(voter)
-            self._group_note(g, f"{me.capitalize()} voted {'to remove' if yes else 'to keep'} {them} "
+            self._group_note(g, f"{_cap(me)} voted {'to remove' if yes else 'to keep'} {them} "
                                 f"({len(v['yes'])} yes, {len(v['no'])} no).", sender=sender)
         need, voters = self._votes_needed(g, t), len(g["members"]) - 1
         if len(v["yes"]) >= need:
             del votes[str(t)]
             g["members"] = [m for m in g["members"] if m != t]
-            self._group_note(g, f"{them.capitalize()} {'were' if t == self.human_id else 'was'} voted out of the group.")
+            self._group_note(g, f"{_cap(them)} {'were' if t == self.human_id else 'was'} voted out of the group.")
             for gp in self.pacts.remove_member(g["id"], t, self.game.turn):
-                self._gp_record(gp, f"{them.capitalize()} {'are' if t == self.human_id else 'is'} out of the group pact "
+                self._gp_record(gp, f"{_cap(them)} {'are' if t == self.human_id else 'is'} out of the group pact "
                                     f"{gp.key} ({gp.title}) too.", "info")
             if len(g["members"]) < 2:
                 g["closed"] = True
@@ -445,7 +476,7 @@ class Council:
             return ActionResult(False, f"only the group's founder ({self._group_name(founder)}) sets its goal; "
                                        "suggest one in the chat")
         text = " ".join(str(text or "").split())[:160]
-        me = self._group_name(who).capitalize()
+        me = _cap(self._group_name(who))
         if not text:
             g.pop("goal", None)
             self._group_note(g, f"{me} cleared the group's goal.", sender=None if who == self.human_id else who)
@@ -469,7 +500,7 @@ class Council:
         g["members"] = sorted(g["members"] + [t])
         g["ever"] = sorted(set(g.get("ever", g["members"])) | {t})
         self._sync_groups()
-        self._group_note(g, f"{self._group_name(actor).capitalize()} added {self._group_name(t)} to the group chat.",
+        self._group_note(g, f"{_cap(self._group_name(actor))} added {self._group_name(t)} to the group chat.",
                          sender=None if actor == self.human_id else actor)
         return ActionResult(True, f"added {self._group_name(t)} to {g['id']}")
 
@@ -481,39 +512,93 @@ class Council:
         self._record(ADVISOR, "message", str(text).strip()[:1500], sender=self.human_id)
         return True
 
+    def _advise(self, call):
+        """Run an advisor call. It may run while the leaders take their turn (the web server gives the advisor
+        its own worker), so a read that catches the leaders' work mid-change ("dictionary changed size during
+        iteration") is simply tried again."""
+        for attempt in range(3):
+            try:
+                return call()
+            except RuntimeError as e:
+                if "changed size during iteration" not in str(e) or attempt == 2:
+                    raise
+                time.sleep(0.2)
+
     def advisor_reply(self) -> None:
-        self.status = "Your advisor is thinking…"
-        try:
-            text = self.advisor.answer(self)
-        except Exception as e:   # a failed call shouldn't break the chat
-            text = f"(Your advisor couldn't answer just now: {e})"
-        finally:
-            self.status = ""
+        with self._advisor_lock:
+            self.advisor_status = "Your advisor is thinking…"
+            try:
+                text = self._advise(lambda: self.advisor.answer(self))
+            except Exception as e:   # a failed call shouldn't break the chat
+                text = f"(Your advisor couldn't answer just now: {e})"
+            finally:
+                self.advisor_status = ""
         self._record(ADVISOR, "message", text, f"🧭 Advisor: {text}", advisor=True)
 
-    def advisor_picks(self) -> dict | None:
-        """The advisor's recommendations for this turn, next to Civ's own: in the Advisor channel and in Civ."""
+    def advisor_picks(self, turn: int | None = None) -> dict | None:
+        """The advisor's recommendations for this turn, next to Civ's own: in the Advisor channel and in Civ.
+
+        turn: the turn they're for (the real game: the one that just began). They're read when it begins, and
+        dropped if you've ended it by the time they're ready: advice for a turn that's over is stale.
+        """
         if self.advisor is None or not self.advisor_on:
             return None
-        self.status = "Your advisor is looking over your empire…"
-        try:
-            picks = self.advisor.picks(self)
-        except Exception:
-            picks = None
-        finally:
-            self.status = ""
+        if turn is not None and not self._still_turn(turn):
+            return None   # you've ended that turn already: the next one's picks are on their way
+        with self._advisor_lock:
+            self.advisor_status = "Your advisor is looking over your empire…"
+            try:
+                picks = self._advise(lambda: self.advisor.picks(self))
+            except Exception:
+                picks = None
+            finally:
+                self.advisor_status = ""
         if not picks:
             return None
-        line = picks_text(picks)
+        if turn is not None and not self._still_turn(turn):
+            return None   # the turn ended while the advisor was thinking: research done, units built since
+        line = picks_text(picks, self.lang())
         self._record(ADVISOR, "picks", picks.get("headline") or line, f"🧭 Advisor's picks: {line}",
-                     advisor=True, picks=picks)
-        notify = getattr(self.game, "notify", None)
-        if notify is not None and self.civ_notify and line:
+                     advisor=True, picks=picks, **({"turn": turn} if turn is not None else {}))
+        pin = getattr(self.game, "pin", None)
+        if picks.get("settle") and pin is not None:   # the site it advises, on your map (its one pin, replaced)
             try:
-                notify(self.human_id, "Your advisor (Civ Council)", (picks.get("headline", "") + " " + line).strip()[:300])
+                pin(ADVISOR_PIN, picks["settle"]["tile"], self._words()["settle_pin"],
+                    who=self._words()["advisor_who"], keep=1)
+            except Exception:
+                pass
+        notify = getattr(self.game, "notify", None)
+        body = "[NEWLINE]".join(x for x in (str(picks.get("headline") or "").strip(), line) if x)   # picks a line below
+        if notify is not None and self.civ_notify and body:
+            try:
+                notify(self.human_id, self._words()["advisor"], body[:300])
             except Exception:
                 pass
         return picks
+
+    def _still_turn(self, turn: int) -> bool:
+        """It's still that turn and still your move (read now, not from the cache)."""
+        now = getattr(self.game, "turn_now", None)
+        if now is None:
+            return self.game.turn == turn
+        try:
+            current, active = now()
+        except Exception:   # can't tell: better late advice than none
+            return True
+        return current == turn and active
+
+    def lang(self) -> str:
+        """The language your advisor and Civ's notifications use: --language, or else the game's own."""
+        if self.language and self.language != "auto":
+            return self.language
+        get = getattr(self.game, "language", None)
+        try:
+            return get() if callable(get) else "en"
+        except Exception:
+            return "en"
+
+    def _words(self) -> dict:
+        return NOTIFY_WORDS.get(self.lang(), NOTIFY_WORDS["en"])
 
     # ---- models (the browser's Settings) ------------------------------------------------
     MODEL_JOBS = ("turn", "talk", "strategy", "advisor")
@@ -550,13 +635,13 @@ class Council:
             if v not in self.MODEL_CHOICES and not (k == "strategy" and v == "off"):
                 return f"unknown model {v!r} for {k}"
         make = self.llm_factory
-        for agent in self.agents.values():
+        for agent in self.agents.values():   # the leaders don't think first: turns go several times faster
             if "turn" in jobs:
-                agent.client = make(jobs["turn"], None)
+                agent.client = make(jobs["turn"], None, think=False)
             if "talk" in jobs:
-                agent.talk_client = make(jobs["talk"], self.TIMEOUTS["talk"])
+                agent.talk_client = make(jobs["talk"], self.TIMEOUTS["talk"], think=False)
             if "strategy" in jobs:
-                agent.strategy_client = None if jobs["strategy"] == "off" else make(jobs["strategy"], None)
+                agent.strategy_client = None if jobs["strategy"] == "off" else make(jobs["strategy"], None, think=False)
         if "advisor" in jobs and self.advisor is not None:
             self.advisor.client = make(jobs["advisor"], self.TIMEOUTS["advisor"])
         self.models.update(jobs)
@@ -595,6 +680,89 @@ class Council:
             else:
                 out[word] = c.label + ("" if self._met(reader, c.id) else " (you haven't met them)")
         return {"names_in_message": out} if out else {}
+
+    def _settle_guard(self, actor: int, d: Decision) -> str | None:
+        """A settle order that a pact of the leader's rules out isn't carried out, unless the leader ends that pact
+        in the same reply (breaking it openly). Takes the order out of d.orders and says why (None: it stands)."""
+        tile = d.orders.get("settle") if isinstance(d.orders, dict) else None
+        try:
+            tile = int(tile)
+        except (TypeError, ValueError):
+            return None
+        ending = {str(a.get("pact") or "").strip().lower() for a in d.actions
+                  if isinstance(a, dict) and a.get("type") == "end_pact"}
+        why = self._settle_breaks(actor, tile, ending)
+        if why:
+            d.orders = {k: v for k, v in d.orders.items() if k != "settle"}
+            self.agents[actor].note_setback(self.game.turn, f"settle: {why}")
+        return why
+
+    def _settle_breaks(self, actor: int, tile: int, ending=frozenset()) -> str | None:
+        """Why a city at map tile `tile` would break one of the actor's pacts (cities kept N tiles apart), or None.
+        Pacts in `ending` (being ended in the same reply) don't count."""
+        near = getattr(self.game, "nearest_city", None)
+        if near is None:
+            return None
+        for q in self.pacts.active(actor):
+            n = min_distance(q)
+            if not n or q.key.lower() in ending:
+                continue
+            other = q.other(actor)
+            try:
+                got = near(tile, other)
+            except Exception:
+                got = None
+            if got and got[0] < n:
+                return (f"that site is {got[0]} tiles from {got[1]} ({self.game.civ(other).leader}): your pact "
+                        f"{q.title} keeps your cities at least {n} tiles apart")
+        return None
+
+    def _settle_orders_keep_pacts(self) -> None:
+        """A standing settle order that a pact made since rules out is dropped (the leader is told), so no settler
+        is sent there again."""
+        for aid, standing in list(getattr(self.game, "orders", {}).items()):
+            tile = standing.get("settle") if isinstance(standing, dict) else None
+            if tile is None or aid not in self.agents:
+                continue
+            try:
+                why = self._settle_breaks(aid, int(tile))
+            except (TypeError, ValueError):
+                continue
+            if why:
+                standing.pop("settle", None)
+                standing.pop("settler_sent", None)
+                self.agents[aid].note_setback(self.game.turn, f"settle: {why}")
+
+    def fill_archives(self) -> None:
+        """A leader whose archive of chats is empty (a game from before there were archives) gets it from the chat
+        log: its chat with you, what was said in public, its group chats, and its talks with other leaders where
+        Spy was on to record them. The leaders search it for what someone brings up again (LeaderMemory.search)."""
+        empty = {aid for aid, a in self.agents.items() if not a.memory.archive}
+        if not empty or not self.entries:
+            return
+        for e in self.entries:
+            sender = e.get("sender")
+            if e.get("kind") != "message" or sender is None:
+                continue
+            ch, turn, text = e.get("channel"), e.get("turn") or 0, str(e.get("text") or "")
+            try:
+                who = self.game.civ(sender).leader   # as the leaders' memories name the speaker (you too)
+            except Exception:
+                who = str(e.get("sender_name") or "?")
+            if ch == WORLD:
+                for aid in empty:
+                    if aid == sender or self._met(sender, aid):
+                        self.agents[aid].memory.keep("public", turn, who, text)
+            elif isinstance(ch, str) and ch in self.groups:
+                g = self.groups[ch]
+                for aid in empty & set(g.get("ever", g.get("members", []))):
+                    self.agents[aid].memory.keep(ch, turn, who, text)
+            elif ch == SPY and e.get("to") is not None:
+                for aid, other in ((sender, e["to"]), (e["to"], sender)):
+                    if aid in empty:
+                        self.agents[aid].memory.keep(other, turn, who, text)
+            elif isinstance(ch, int) and ch in empty:   # a leader's chat with you
+                self.agents[ch].memory.keep(self.human_id, turn, who, text)
 
     def _name(self, civ_id: int) -> str:
         c: Civ = self.game.civ(civ_id)
@@ -639,19 +807,19 @@ class Council:
         if (not self.civ_notify or notify is None or sender is None or sender == self.human_id
                 or kind not in ("message", "proposal", "pact", "membership") or channel in (SPY, MINDS)):
             return
-        name = self._name(sender)
+        name, words = self._name(sender), self._words()
         if kind in ("proposal", "pact"):
-            head = f"Offer from {name} (Civ Council)"
+            head = words["offer"].format(name=name)
         elif channel == WORLD:
-            head = f"{name}, to everyone (Civ Council)"
+            head = words["world"].format(name=name)
         elif channel in self.groups:
             if self.human_id not in self.groups[channel]["members"]:
                 return   # a group you're not in stays secret
-            head = f"{name} in {self.groups[channel]['name']} (Civ Council)"
+            head = words["group"].format(name=name, group=self.groups[channel]["name"])
         else:
-            head = f"{name} writes to you (Civ Council)"
+            head = words["private"].format(name=name)
         try:
-            notify(sender, head, text)
+            notify(sender, head, localize_line(text, self.lang()) or text)   # Civ Council's own lines: the game's language
         except Exception:   # a notification is a nicety; never lose a message over it
             pass
 
@@ -722,6 +890,10 @@ class Council:
     def _carry_out(self, actor: int, d: Decision) -> None:
         """Apply an AI leader's decision: messages, proposal answers, actions."""
         leader = self.game.civ(actor).leader
+        # Once a leader has had the last word with you this turn, it doesn't write to you again until you answer:
+        # a reply round about something else isn't a reason to say the same thing twice
+        last = next((e for e in reversed(self.entries) if e.get("channel") == actor and e.get("kind") == "message"), None)
+        had_last_word = last is not None and last.get("sender") == actor and last.get("turn") == self.game.turn
         if d.error:
             self._record(WORLD, "error", f"{leader}'s message was garbled ({d.error}).",
                          f"⚠️  {leader}'s advisor garbled the message ({d.error}).", **self._hush(actor))
@@ -732,6 +904,8 @@ class Council:
         for m in d.messages:
             to = self.resolve(m.get("to", ""))
             if to is None or to == actor:
+                continue
+            if to == self.human_id and had_last_word:
                 continue
             if isinstance(to, int) and not self._met(actor, to):
                 continue
@@ -762,9 +936,10 @@ class Council:
             if p is None:
                 continue
             kind = "treaty" if res.ok else "error"
-            if p.kind == "propose_deal" and self.human_id in (p.sender, p.target):
+            if self.human_id in (p.sender, p.target):   # your offers and theirs: the answer in that leader's chat
                 other = p.sender if p.sender != self.human_id else p.target
-                self._record(other, kind, res.message, f"📜 {res.message}")   # your deals: in that leader's chat
+                said, how = self._outcome(p, bool(r.get("accept")), res)
+                self._record(other, how, said, f"📜 {res.message}")
             elif p.kind == "propose_deal":
                 if res.ok and "rejected" not in res.message:
                     self._add_history("deal", res.message)
@@ -773,11 +948,14 @@ class Council:
             elif res.ok:
                 self._record(WORLD, "treaty", res.message, f"📜 {res.message}", **self._hush(actor, p.sender, p.target))
         set_orders = getattr(self.game, "set_orders", None)
-        if d.orders and set_orders:
+        guard = self._settle_guard(actor, d) if (d.orders and set_orders) else None
+        if (d.orders or guard) and set_orders:
             try:
-                notes = set_orders(actor, d.orders)
+                notes = set_orders(actor, d.orders) if d.orders else []
             except Exception as e:   # a game hiccup shouldn't lose the leader's messages
                 notes = [f"orders failed: {e}"]
+            if guard:
+                notes = [f"settle: {guard}"] + notes
             if notes:
                 text = f"{leader}'s orders: " + "; ".join(notes)
                 self._record(MINDS, "orders", text, f"🧠 {text}" if self.spy else None, sender=actor)
@@ -1150,6 +1328,10 @@ class Council:
         world as it was when the turn started), then their decisions are carried out in a fixed order."""
         aids = [a for a in aids if self.game.civ(a).alive]
         review = review or set()
+        lang = self.lang()
+        for a in aids:   # they write in the game's language
+            if a in self.agents:
+                self.agents[a].language = lang
         if self.parallel <= 1 or len(aids) < 2:
             for aid in aids:
                 self._decide(aid, mode, aid in review)
@@ -1159,20 +1341,30 @@ class Council:
             for aid in aids:
                 self._inbox[aid] = []
         self.status = f"{len(aids)} leaders are thinking…"
+        timing = self._timing
+        t0 = time.time()
         try:
             with ThreadPoolExecutor(max_workers=self.parallel) as pool:
                 futures = {aid: pool.submit(self.agents[aid].decide, self.game, mode, inboxes[aid],
                                             self._from_human(inboxes[aid]), aid in review) for aid in aids}
+            t1 = time.time()
             for aid in aids:
                 d = futures[aid].result()
                 self._record_mind(aid, d, mode, with_human=self._from_human(inboxes[aid]), review=aid in review)
                 self._carry_out(aid, d)
+            if timing is not None and mode == "turn":   # where a turn's time goes (on_new_turn logs it)
+                stage = "leaders thinking"
+                timing[stage] = timing.get(stage, 0.0) + t1 - t0
+                briefed = sum(getattr(self.agents[a], "last_briefing_seconds", 0.0) for a in aids)
+                timing[f"({stage}: their briefings, added up)"] = timing.get(f"({stage}: their briefings, added up)", 0.0) + briefed
+                timing["carrying out their decisions"] = timing.get("carrying out their decisions", 0.0) + time.time() - t1
         finally:
             self.status = ""
 
     def _decide(self, aid: int, mode: str, review: bool = False) -> None:
         with self._mail_lock:
             inbox, self._inbox[aid] = self._inbox[aid], []
+        self.agents[aid].language = self.lang()
         self._thinking(aid)
         try:
             d = self.agents[aid].decide(self.game, mode, inbox, self._from_human(inbox), review)
@@ -1268,18 +1460,95 @@ class Council:
             self.respond(theirs.id, False)
         return res, self.post(to, text)
 
+    def offer_access(self, to: int, kind: str, note: str = "") -> tuple[ActionResult, list[int]]:
+        """You offer a leader a delegation or a resident embassy (Civ's rules; you pay when they accept). It
+        reaches them as your message in your private chat, so they answer right away. Returns (result, who
+        should answer)."""
+        to = int(to)
+        if kind not in ACCESS_COSTS:
+            return ActionResult(False, f"unknown offer {kind!r}"), []
+        if to not in self.agents:
+            return ActionResult(False, "you can only offer that to AI leaders"), []
+        if not self._met(self.human_id, to):
+            return ActionResult(False, "you haven't met that leader yet"), []
+        note = str(note or "").strip()[:300]
+        res = self.game.apply(self.human_id, {"type": kind, "target": to, "note": note})
+        if not res.ok or res.proposal_id is None:
+            return res, []
+        cost = ACCESS_COSTS[kind]
+        text = (f"🤝 Delegation offer #{res.proposal_id}: my envoys would bring you a gift of {cost} gold, if you'll "
+                "receive them." if kind == "send_delegation" else
+                f"🏛️ Embassy offer #{res.proposal_id}: I'd like to keep a resident embassy at your court "
+                f"({cost} gold from my treasury).") + (f" {note}" if note else "")
+        return res, self.post(to, text)
+
+    def offer_stance(self, to: int, kind: str) -> tuple[ActionResult, list[int]]:
+        """You offer a leader friendship, an alliance or peace (Civ's rules). It reaches them as your message in
+        your private chat, so they answer right away, and their answer shows there too. Returns (result, who
+        should answer)."""
+        to = int(to)
+        if kind not in STANCE_OFFERS:
+            return ActionResult(False, f"unknown offer {kind!r}"), []
+        if to not in self.agents:
+            return ActionResult(False, "you can only offer that to AI leaders"), []
+        if not self._met(self.human_id, to):
+            return ActionResult(False, "you haven't met that leader yet"), []
+        res = self.game.apply(self.human_id, {"type": kind, "target": to})
+        if not res.ok:
+            return res, []
+        if res.proposal_id is None:   # a friendship renewal: it goes out the turn the old one lapses
+            self._record(to, "info", res.message, f"📜 {res.message}")
+            return res, []
+        return res, self.post(to, f"🤝 I offer you {PROPOSAL_LABELS[kind]} (proposal #{res.proposal_id}).")
+
+    def _chat_with(self, civ_id) -> int | str:
+        """Your private chat with that leader, where what you did with them shows (else the World channel)."""
+        try:
+            civ_id = int(civ_id)
+        except (TypeError, ValueError):
+            return WORLD
+        return civ_id if civ_id in self.agents else WORLD
+
     def act(self, action: dict) -> list[str]:
+        """Your diplomacy button (war, denouncing, ending a friendship): done at once, shown in your chat with
+        that leader. The rest of the world hears of it with the turn's news."""
         start = len(self.feed)
         res = self.game.apply(self.human_id, action)
         kind = "war" if res.ok and action.get("type") == "declare_war" else "treaty" if res.ok else "error"
-        self._record(WORLD, kind, res.message, ("✅ " if res.ok else "❌ ") + res.message)
+        self._record(self._chat_with(action.get("target")), kind, res.message, ("✅ " if res.ok else "❌ ") + res.message)
         return self.feed[start:]
 
     def respond(self, proposal_id: int, accept: bool) -> list[str]:
+        """Your answer to a leader's offer: what came of it shows in your chat with them."""
         start = len(self.feed)
+        p = next((x for x in self.game.pending_proposals(self.human_id) if x.id == proposal_id), None)
         res = self.game.resolve_proposal(proposal_id, self.human_id, accept)
-        self._record(WORLD, "treaty" if res.ok else "error", res.message, ("✅ " if res.ok else "❌ ") + res.message)
+        said, how = self._outcome(p, accept, res) if p is not None else (res.message, "treaty" if res.ok else "error")
+        self._record(self._chat_with(p.sender if p else None), how, said, ("✅ " if res.ok else "❌ ") + res.message)
         return self.feed[start:]
+
+    def _outcome(self, p, accepted: bool, res: ActionResult) -> tuple[str, str]:
+        """What came of an offer between you and a leader, said from your side for your chat with them:
+        (text, kind). Kind "treaty" when it's done, "declined" when it was turned down, "error" when it fell through.
+        The game's own line (res.message, "X of A and Y of B made a deal...") stays the world's record."""
+        if not res.ok:
+            return res.message, "error"
+        yours = p.sender == self.human_id
+        leader = self.game.civ(p.target if yours else p.sender).leader
+        if p.kind == "propose_deal":
+            if not accepted:
+                return (f"{leader} declined your deal #{p.id}." if yours else f"You declined {leader}'s deal #{p.id}."), "declined"
+            terms = deal_summary(p.terms, "you", leader) if yours else deal_summary(p.terms, leader, "you")
+            return (f"Peace #{p.id} made: {terms}." if p.terms.get("peace") else f"Deal #{p.id} done: {terms}."), "treaty"
+        if p.kind in ACCESS_NOUNS and yours:
+            verb = "accepted" if accepted else "declined"
+            return f"{leader} {verb} your {ACCESS_NOUNS[p.kind]} (proposal #{p.id}).", "treaty" if accepted else "declined"
+        label = PROPOSAL_LABELS[p.kind]
+        if yours:
+            verb = "accepted" if accepted else "declined"
+            return f"{leader} {verb} your offer of {label} (proposal #{p.id}).", "treaty" if accepted else "declined"
+        verb = "accepted" if accepted else "declined"
+        return f"You {verb} {leader}'s offer of {label} (proposal #{p.id}).", "treaty" if accepted else "declined"
 
     # ---- turns -----------------------------------------------------------------
     def end_turn(self) -> list[str]:
@@ -1288,7 +1557,7 @@ class Council:
         for aid in self.agents:
             if self.game.civ(aid).alive:
                 self._decide(aid, "turn")
-        self._settle_replies()
+        self._chatter(None)   # at once: this world moves on right after
         events = self.game.end_turn()
         for event in events:
             self._record(WORLD, "event", event, f"🌍 {event}", **self._event_hush(event))
@@ -1305,25 +1574,36 @@ class Council:
         every AI leader takes its turn. (The mock world uses end_turn, which moves the world itself.)"""
         start = len(self.feed)
         began = time.time()
+        self._timing = {}   # where the turn's time goes, for the log
+        lap = [began]
+        reads = getattr(getattr(self.game, "link", None), "take_time", None)
+        if callable(reads):
+            reads()   # from now: the game's time by Lua snippet, for this turn
+
+        def mark(what: str) -> None:   # the stage since the last mark
+            now = time.time()
+            self._timing[what] = self._timing.get(what, 0.0) + now - lap[0]
+            lap[0] = now
+
         events = self.game.end_turn()
+        mark("reading the game")
         for event in events:
             self._record(WORLD, "event", event, f"🌍 {event}", **self._event_hush(event))
         self._record(WORLD, "turn", f"Turn {self.game.turn} begins", f"— Turn {self.game.turn} begins —")
         self._tick_pacts()
         self._world_news(events)
         self.sync_moments()
-        self._write_personas()
-        self._plan_strategies(events)
+        mark("news")
         quieted: dict[int, list[str]] = {}
         for _turn, sender, what in getattr(self.game, "take_quieted", lambda: [])():   # Civ's own AI pop-ups we closed
             if what == "YOU_OPENED":
                 continue   # you opened Civ's leader screen: closed on purpose, nothing to report
             if what not in quieted.setdefault(sender, []):
                 quieted[sender].append(what)
-        for sender, whats in quieted.items():
+        for sender, whats in quieted.items():   # nothing for you to act on: noted among the leaders' thoughts
             if sender in self.agents:
-                self._record(sender, "info", f"Civ's own AI sent you {', '.join(whats)} for {self._name(sender)}; "
-                             f"Civ Council closed it ({self._name(sender)} speaks for itself here).", None)
+                self._record(MINDS, "info", f"Civ's own AI sent you {', '.join(whats)} for {self._name(sender)}; "
+                             f"Civ Council closed it ({self._name(sender)} speaks for itself here).", None, sender=sender)
         for q in getattr(self.game, "take_renewed", lambda: [])():   # queued friendship renewals that just went out
             if q.target == self.human_id and q.sender in self.agents:
                 text = f"{self.game.civ(q.sender).leader} offers you {proposal_label(q)} (renewing your friendship)."
@@ -1331,20 +1611,35 @@ class Council:
         take_expired = getattr(self.game, "take_expired", None)
         if take_expired:
             self.expired(take_expired())
+        self._settle_orders_keep_pacts()
         reapply = getattr(self.game, "reapply_orders", None)
         if reapply:
             notes = reapply()
             if notes:
                 text = "Standing orders: " + "; ".join(notes)
                 self._record(MINDS, "orders", text)
+        mark("standing orders")
         due = {aid for aid in self.agents if self.game.civ(aid).alive and self._review_due(aid)}
+        with self._chatter_lock:   # a round of their talk from last turn still under way: it ends first
+            pass
         self._decide_all(list(self.agents), "turn", review=due)
         for aid in due:
             self._last_review[aid] = self.game.turn
         self._settle_replies()
         self._pair_count.clear()
-        self.consolidate(self._summaries_due())
-        self.advisor_picks()
+        # Long work that changes nothing in this turn: Next Turn doesn't wait for it (a new grand strategy guides
+        # the leader from the next turn)
+        self._in_background(lambda: self._reflect(events))
+        spent = time.time() - began
+        print(f"[turn] T{self.game.turn} took {round(spent)} s: " + ", ".join(
+            f"{what} {round(sec)} s" for what, sec in self._timing.items() if sec >= 0.5), flush=True)
+        if callable(reads):   # the slowest reads of the game this turn (one channel: they queue)
+            top = sorted(reads().items(), key=lambda kv: -kv[1][1])[:6]
+            print("[turn] reading the game: " + ", ".join(f"{name} {n}x {round(sec)} s" for name, (n, sec) in top),
+                  flush=True)
+        self._timing = None
+        # (your advisor's picks aren't here: the server asks for them the moment your turn begins, on the
+        # advisor's own worker, so they're read from the new turn rather than after the leaders are done)
         self.turn_seconds[self.game.turn] = round(time.time() - began, 1)   # before saving, so it's kept
         if self.memory_dir:
             self.save_memories(self.memory_dir)
@@ -1399,14 +1694,50 @@ class Council:
             text = f"{', '.join(known)} reflected on recent history (memory condensed)."
             self._record(WORLD, "info", text, f"📚 {text}")
 
+    def _reflect(self, events: list[str]) -> None:
+        """The leaders' long thinking: personas (once a game), grand strategies when due, memory summaries."""
+        began = time.time()
+        self._write_personas()
+        self._plan_strategies(events)
+        mid = time.time()
+        self.consolidate(self._summaries_due())
+        took = [(what, sec) for what, sec in (("personas, grand strategies", mid - began),
+                                              ("memory summaries", time.time() - mid)) if sec >= 0.5]
+        if took:
+            print(f"[background] T{self.game.turn}: " + ", ".join(f"{w} {round(sec)} s" for w, sec in took), flush=True)
+
+    def _in_background(self, fn) -> None:
+        """fn on the background worker when the server gives one (one at a time with the leaders' talk; a new
+        turn's decisions wait for it to end), else at once."""
+        if callable(self.background):
+            def job():
+                with self._chatter_lock:
+                    fn()
+            self.background(job)
+        else:
+            fn()
+
     def _settle_replies(self) -> None:
-        """AIs who got messages from other AIs may answer, for a limited number of rounds."""
+        """AIs who got messages from other AIs may answer, for a limited number of rounds: in the background when
+        the server gives one (Next Turn doesn't wait for their talk among themselves), else at once."""
+        if callable(self.background):
+            turn = self.game.turn
+            self.background(lambda: self._chatter(turn))
+        else:
+            self._chatter(None)
+
+    def _chatter(self, turn: int | None) -> None:
+        """The rounds of the leaders answering each other. Begun for `turn`: stops once a new turn has begun (what's
+        left in their inboxes, they read in that turn)."""
         for _ in range(self.reply_rounds):
-            waiting = [aid for aid, box in self._inbox.items()
-                       if any(m["from_id"] != self.human_id for m in box) and self.game.civ(aid).alive]
-            if not waiting:
-                return
-            self._decide_all(waiting, "reply")
+            with self._chatter_lock:
+                if turn is not None and self.game.turn != turn:
+                    return
+                waiting = [aid for aid, box in self._inbox.items()
+                           if any(m["from_id"] != self.human_id for m in box) and self.game.civ(aid).alive]
+                if not waiting:
+                    return
+                self._decide_all(waiting, "reply")
 
     # ---- persistence -------------------------------------------------------------
     # ---- usage ------------------------------------------------------------------------
@@ -1606,3 +1937,4 @@ class Council:
             self._sync_groups()   # the leaders are back in their group chats too
             if self.entries:
                 self._ids = itertools.count(max(e["id"] for e in self.entries) + 1)
+            self.fill_archives()
